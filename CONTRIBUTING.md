@@ -3,8 +3,9 @@
 Thank you for improving Citadelle.
 
 Contributions are accepted under the [Contributor Assignment Agreement](CLA.md), which must be
-signed before a pull request can be merged. On your first pull request, a comment explains how:
-you sign once, by commenting with this exact sentence:
+signed before a pull request can be merged. Until you have signed it, the `cla` check of your
+pull request fails and explains how: you sign once, by commenting on the pull request with this
+exact sentence:
 
 > I have read the Citadelle Contributor Assignment Agreement and I hereby sign it.
 
