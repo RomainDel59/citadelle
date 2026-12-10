@@ -2,77 +2,81 @@ name: CLA
 
 # Contributions are accepted under the Contributor Assignment Agreement (CLA.md). A contributor
 # signs it once, by commenting the signature sentence on a pull request; the comment is the
-# record of the signature. The "cla" commit status of each pull request tells whether its author
-# has signed. The pull request code is never checked out nor run, so pull_request_target is safe.
+# record of the signature. The "cla" check of each pull request tells whether its author has
+# signed. It runs on pull_request, with read-only access, and never checks out the pull request
+# code; a signature comment reruns the check.
 on:
-  pull_request_target:
-    types: [opened, reopened, synchronize, closed]
+  pull_request:
+    types: [opened, reopened, synchronize]
   issue_comment:
     types: [created]
 
 permissions:
   contents: read
-  pull-requests: write
-  issues: write
-  statuses: write
 
-concurrency:
-  group: cla-${{ github.event.pull_request.number || github.event.issue.number }}
+env:
+  SENTENCE: I have read the Citadelle Contributor Assignment Agreement and I hereby sign it.
 
 jobs:
   cla:
-    if: github.event_name == 'pull_request_target' || github.event.issue.pull_request
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - name: Check the signature of the pull request author
         env:
           GH_TOKEN: ${{ github.token }}
-          NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          AUTHOR_TYPE: ${{ github.event.pull_request.user.type }}
           OWNER: ${{ github.repository_owner }}
-          MERGED: ${{ github.event.action == 'closed' && github.event.pull_request.merged }}
-          SENTENCE: I have read the Citadelle Contributor Assignment Agreement and I hereby sign it.
         run: |
-          pull=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER")
-          author=$(printf '%s' "$pull" | jq -r '.user.login')
-          author_type=$(printf '%s' "$pull" | jq -r '.user.type')
-          head=$(printf '%s' "$pull" | jq -r '.head.sha')
-
-          # Once merged, the conversation is locked so that the signature stays as it was.
-          if [ "$MERGED" = true ]; then
-            gh api -X PUT "repos/$GITHUB_REPOSITORY/issues/$NUMBER/lock" -f lock_reason=resolved
+          if [ "$AUTHOR" = "$OWNER" ] || [ "$AUTHOR_TYPE" = Bot ]; then
+            echo "The owner and bots do not sign the CLA."
             exit 0
           fi
-          [ "$(printf '%s' "$pull" | jq -r '.state')" = open ] || exit 0
-
-          status() {
-            gh api "repos/$GITHUB_REPOSITORY/statuses/$head" \
-              -f state="$1" -f context=cla -f description="$2" >/dev/null
-          }
-
-          if [ "$author" = "$OWNER" ] || [ "$author_type" = Bot ]; then
-            status success "The owner and bots do not sign the CLA"
-            exit 0
-          fi
-
           # A signature is a comment of the author, in any pull request, made of the sentence only.
           signed=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/comments?per_page=100" \
-            | jq -s --arg author "$author" --arg sentence "$SENTENCE" \
+            | jq -s --arg author "$AUTHOR" --arg sentence "$SENTENCE" \
               '[.[][] | select(.user.login == $author and (.body | gsub("^\\s+|\\s+$"; "")) == $sentence)] | length')
           if [ "$signed" -gt 0 ]; then
-            status success "$author has signed the CLA"
+            echo "$AUTHOR has signed the CLA."
             exit 0
           fi
+          message="$AUTHOR has not signed the Contributor Assignment Agreement (CLA.md) yet. Read it, then sign it by commenting on this pull request with exactly this sentence: $SENTENCE"
+          echo "::error::$message"
+          {
+            echo "### Contributor Assignment Agreement"
+            echo
+            echo "Thank you for your contribution, @$AUTHOR. Citadelle accepts contributions under its [Contributor Assignment Agreement](https://github.com/$GITHUB_REPOSITORY/blob/master/CLA.md). Please read it, then sign it by commenting on this pull request with exactly this sentence:"
+            echo
+            echo "> $SENTENCE"
+            echo
+            echo "You only sign once: the signature then applies to all your contributions."
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 1
 
-          status failure "$author has not signed the CLA yet"
-          marker='<!-- cla-request -->'
-          asked=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$NUMBER/comments?per_page=100" \
-            | jq -s --arg marker "$marker" '[.[][] | select(.body | contains($marker))] | length')
-          if [ "$asked" -eq 0 ]; then
-            body=$(printf '%s\n\n%s\n\n%s\n\n%s\n\n%s\n' \
-              "$marker" \
-              "Thank you for your contribution, @$author. Citadelle accepts contributions under its [Contributor Assignment Agreement](https://github.com/$GITHUB_REPOSITORY/blob/master/CLA.md). Please read it, then sign it by commenting on this pull request with exactly this sentence:" \
-              "> $SENTENCE" \
-              "You only sign once: the signature then applies to all your contributions." \
-              "This pull request cannot be merged before the agreement is signed.")
-            gh api "repos/$GITHUB_REPOSITORY/issues/$NUMBER/comments" -f body="$body" >/dev/null
+  recheck:
+    if: github.event_name == 'issue_comment' && github.event.issue.pull_request
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      pull-requests: read
+    steps:
+      - name: Rerun the check once the author has signed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.issue.number }}
+          COMMENTER: ${{ github.event.comment.user.login }}
+          BODY: ${{ github.event.comment.body }}
+        run: |
+          [ "$(printf '%s' "$BODY" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | tr -d '\r')" = "$SENTENCE" ] || exit 0
+          pull=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER")
+          [ "$(printf '%s' "$pull" | jq -r '.user.login')" = "$COMMENTER" ] || exit 0
+          head=$(printf '%s' "$pull" | jq -r '.head.sha')
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/cla.yml/runs?event=pull_request&head_sha=$head" \
+            --jq '[.workflow_runs[] | select(.status == "completed" and .conclusion != "success")][0].id // empty')
+          if [ -n "$run" ]; then
+            gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runs/$run/rerun-failed-jobs"
           fi
