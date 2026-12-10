@@ -1,0 +1,15 @@
+services:
+  vaultwarden:
+    image: {{ versions.images.vaultwarden }}
+    container_name: vaultwarden
+    restart: unless-stopped
+    networks:
+      - proxy
+    volumes:
+      - {{ data_directory }}/vaultwarden:/data
+    env_file:
+      - vaultwarden.env
+
+networks:
+  proxy:
+    external: true

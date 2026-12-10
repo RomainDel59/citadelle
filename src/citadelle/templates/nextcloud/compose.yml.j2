@@ -1,0 +1,70 @@
+services:
+  nextcloud:
+    image: {{ versions.images.nextcloud }}
+    container_name: nextcloud
+    restart: unless-stopped
+    networks:
+      - proxy
+      - internal
+    volumes:
+      - {{ data_directory }}/nextcloud/app:/var/www/html
+{% if config.access.tls.mode == 'internal' %}
+      - {{ data_directory }}/nextcloud/caddy-ca/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro
+{% endif %}
+    env_file:
+      - nextcloud.env
+    depends_on:
+      - nextcloud-db
+
+  nextcloud-cron:
+    image: {{ versions.images.nextcloud }}
+    container_name: nextcloud-cron
+    restart: unless-stopped
+    entrypoint: /cron.sh
+    networks:
+      internal:
+      egress:
+        gw_priority: 1
+    volumes:
+      - {{ data_directory }}/nextcloud/app:/var/www/html
+    depends_on:
+      - nextcloud
+
+  nextcloud-db:
+    image: {{ versions.images.mariadb }}
+    container_name: nextcloud-db
+    restart: unless-stopped
+    command:
+      - --slow_query_log=1
+      - --long_query_time=2
+      - --innodb_log_file_size=256M
+      - --table_open_cache=4000
+    networks:
+      - internal
+    volumes:
+      - {{ data_directory }}/nextcloud/db:/var/lib/mysql
+    env_file:
+      - nextcloud-db.env
+
+{% if services.appapi.enabled %}
+  appapi-harp:
+    image: {{ versions.images.appapi_harp }}
+    container_name: appapi-harp
+    hostname: appapi-harp
+    restart: unless-stopped
+    networks:
+      - proxy
+    env_file:
+      - appapi-harp.env
+    volumes:
+      - /run/user/{{ config.installation.service_uid }}/docker.sock:/var/run/docker.sock
+      - {{ data_directory }}/nextcloud/appapi-harp-certs:/certs
+{% endif %}
+
+networks:
+  proxy:
+    external: true
+  internal:
+    internal: true
+  egress:
+    driver: bridge

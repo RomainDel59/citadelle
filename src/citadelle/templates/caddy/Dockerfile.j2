@@ -1,0 +1,9 @@
+{% if tls_dns_provider %}
+FROM {{ versions.images.caddy_builder }} AS builder
+RUN xcaddy build --with {{ tls_dns_provider.caddy_module }}@{{ tls_dns_provider.caddy_module_version }}
+
+FROM {{ versions.images.caddy }}
+COPY --from=builder /usr/bin/caddy /usr/bin/caddy
+{% else %}
+FROM {{ versions.images.caddy }}
+{% endif %}

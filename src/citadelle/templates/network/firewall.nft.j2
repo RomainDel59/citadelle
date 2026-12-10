@@ -1,0 +1,18 @@
+table inet citadelle {
+	chain input {
+		type filter hook input priority filter; policy drop;
+
+		iifname "lo" accept
+		ct state established,related accept
+		udp dport {{ config.network.wireguard.listen_port }} accept
+		iifname "{{ config.network.wireguard.interface }}" ip saddr {{ wireguard_network }} accept
+	}
+
+	chain forward {
+		type filter hook forward priority filter; policy drop;
+	}
+
+	chain output {
+		type filter hook output priority filter; policy accept;
+	}
+}

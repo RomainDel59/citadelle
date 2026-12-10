@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodic Citadelle dynamic DNS update
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec={{ config.network.ddns.interval_minutes }}min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

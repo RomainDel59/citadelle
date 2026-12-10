@@ -1,0 +1,8 @@
+{
+  "dns": [{% for server in config.installation.docker.dns %}"{{ server }}"{% if not loop.last %}, {% endif %}{% endfor %}],
+  "log-driver": "{{ config.installation.docker.logging.driver }}",
+  "log-opts": {
+    "max-size": "{{ config.installation.docker.logging.max_size }}",
+    "max-file": "{{ config.installation.docker.logging.max_file }}"
+  }
+}

@@ -1,0 +1,8 @@
+[Unit]
+Description=Citadelle backup
+After=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=infinity
+ExecStart=/usr/local/sbin/citadelle-backup

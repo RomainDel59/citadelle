@@ -1,0 +1,321 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Citadelle configuration",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "instance", "installation", "network", "access", "services", "backup", "mail"],
+  "properties": {
+    "version": {"const": 1},
+    "instance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "deployment"],
+      "properties": {
+        "name": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]*$"},
+        "deployment": {"enum": ["new", "adopt"]}
+      }
+    },
+    "installation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["operator_user", "service_user", "directory", "data_directory", "required_mounts", "proxy_subnet", "docker_rootless", "docker", "ssh", "automatic_updates"],
+      "properties": {
+        "operator_user": {"type": "string", "minLength": 1},
+        "service_user": {"type": "string", "minLength": 1},
+        "service_uid": {"type": ["integer", "null"], "minimum": 1000},
+        "directory": {"type": "string", "pattern": "^/"},
+        "data_directory": {"type": "string", "pattern": "^/"},
+        "required_mounts": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"type": "string", "pattern": "^/"}
+        },
+        "proxy_subnet": {"type": "string", "minLength": 1},
+        "docker_rootless": {"const": true},
+        "ssh": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "password_authentication", "authorized_keys"],
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "password_authentication": {"type": "boolean"},
+            "authorized_keys": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {"type": "string", "minLength": 1}
+            }
+          }
+        },
+        "automatic_updates": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "time", "automatic_reboot"],
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "time": {"type": "string", "pattern": "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$"},
+            "automatic_reboot": {"type": "boolean"}
+          }
+        },
+        "docker": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["dns", "logging"],
+          "properties": {
+            "dns": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {"type": "string", "minLength": 1}
+            },
+            "logging": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["driver", "max_size", "max_file"],
+              "properties": {
+                "driver": {"const": "json-file"},
+                "max_size": {"type": "string", "pattern": "^[1-9][0-9]*[kmg]$"},
+                "max_file": {"type": "integer", "minimum": 1}
+              }
+            }
+          }
+        }
+      }
+    },
+    "network": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ddns", "wireguard"],
+      "properties": {
+        "ddns": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "provider", "hostname", "service_user", "interval_minutes"],
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "provider": {"type": ["string", "null"], "minLength": 1},
+            "hostname": {"type": ["string", "null"]},
+            "service_user": {"type": "string", "minLength": 1},
+            "interval_minutes": {"type": "integer", "minimum": 1}
+          }
+        },
+        "wireguard": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["interface", "address", "listen_port", "public_endpoint", "client_dns", "peers"],
+          "properties": {
+            "interface": {"type": "string", "pattern": "^[a-zA-Z0-9_.-]{1,15}$"},
+            "address": {"type": "string", "minLength": 1},
+            "listen_port": {"type": "integer", "minimum": 1, "maximum": 65535},
+            "public_endpoint": {"type": "string", "minLength": 1},
+            "client_dns": {"type": "string", "minLength": 1},
+            "peers": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["id", "public_key", "address"],
+                "properties": {
+                  "id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]*$"},
+                  "public_key": {"type": "string", "minLength": 1},
+                  "address": {"type": "string", "minLength": 1}
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "access": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["scope", "tls", "trusted_proxies"],
+      "properties": {
+        "scope": {"const": "vpn"},
+        "trusted_proxies": {"type": "array", "items": {"type": "string"}},
+        "tls": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mode"],
+          "properties": {
+            "mode": {"enum": ["off", "automatic", "internal", "dns"]},
+            "dns_provider": {"enum": ["infomaniak"]}
+          }
+        }
+      }
+    },
+    "services": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["nextcloud", "vaultwarden", "uptime_kuma", "mcp", "appapi", "lucarne"],
+      "properties": {
+        "nextcloud": {"$ref": "#/$defs/nextcloudService"},
+        "vaultwarden": {"$ref": "#/$defs/vaultwardenService"},
+        "uptime_kuma": {"$ref": "#/$defs/endpointService"},
+        "mcp": {"$ref": "#/$defs/mcpService"},
+        "appapi": {"$ref": "#/$defs/toggleService"},
+        "lucarne": {
+          "type": "object",
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "purge": {"type": "boolean", "default": false}
+          },
+          "required": ["enabled"],
+          "additionalProperties": false
+        }
+      }
+    },
+    "backup": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "repository", "retention"],
+      "properties": {
+        "enabled": {"const": true},
+        "repository": {"type": "string"},
+        "retention": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["daily", "weekly", "monthly", "yearly"],
+          "properties": {
+            "daily": {"type": "integer", "minimum": 0},
+            "weekly": {"type": "integer", "minimum": 0},
+            "monthly": {"type": "integer", "minimum": 0},
+            "yearly": {"type": "integer", "minimum": 0}
+          }
+        }
+      }
+    },
+    "mail": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["system", "accounts"],
+      "properties": {
+        "system": {"$ref": "#/$defs/systemMail"},
+        "accounts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "email", "display_name", "imap", "smtp"],
+            "properties": {
+              "id": {"type": "string"},
+              "email": {"type": "string", "format": "email"},
+              "display_name": {"type": "string"},
+              "imap": {"$ref": "#/$defs/mailEndpoint"},
+              "smtp": {"$ref": "#/$defs/mailEndpoint"}
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "toggleService": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled"],
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "purge": {"type": "boolean", "default": false}
+      }
+    },
+    "endpointService": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "endpoint"],
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "purge": {"type": "boolean", "default": false},
+        "endpoint": {"type": ["string", "null"]}
+      }
+    },
+    "nextcloudService": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "endpoint", "admin_user", "applications", "disabled_applications"],
+      "properties": {
+        "enabled": {"const": true},
+        "endpoint": {"type": ["string", "null"]},
+        "admin_user": {"type": "string", "minLength": 1},
+        "applications": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["bookmarks", "calendar", "contacts", "photos"],
+          "properties": {
+            "bookmarks": {"$ref": "#/$defs/nextcloudApplication"},
+            "calendar": {"$ref": "#/$defs/nextcloudApplication"},
+            "contacts": {"$ref": "#/$defs/nextcloudApplication"},
+            "photos": {"$ref": "#/$defs/nextcloudApplication"}
+          }
+        },
+        "disabled_applications": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"type": "string", "pattern": "^[a-z][a-z0-9_-]*$"}
+        }
+      }
+    },
+    "nextcloudApplication": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled"],
+      "properties": {
+        "enabled": {"type": "boolean"}
+      }
+    },
+    "vaultwardenService": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "endpoint", "signups_allowed"],
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "purge": {"type": "boolean", "default": false},
+        "endpoint": {"type": ["string", "null"]},
+        "signups_allowed": {"type": "boolean"}
+      }
+    },
+    "mcpService": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "endpoint", "nextcloud_username"],
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "purge": {"type": "boolean", "default": false},
+        "endpoint": {"type": ["string", "null"]},
+        "nextcloud_username": {"type": "string", "minLength": 1}
+      }
+    },
+    "mailEndpoint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["host", "port", "security", "username"],
+      "properties": {
+        "host": {"type": "string", "minLength": 1},
+        "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+        "security": {"enum": ["none", "starttls", "ssl"]},
+        "username": {"type": "string", "minLength": 1}
+      }
+    },
+    "systemMail": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "sender", "smtp"],
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "sender": {"type": ["string", "null"], "format": "email"},
+        "smtp": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["host", "port", "security", "authentication", "username"],
+          "properties": {
+            "host": {"type": "string", "minLength": 1},
+            "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+            "security": {"enum": ["auto", "ssl"]},
+            "authentication": {"type": "boolean"},
+            "username": {"type": ["string", "null"]}
+          }
+        }
+      }
+    }
+  }
+}

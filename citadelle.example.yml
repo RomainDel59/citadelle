@@ -1,0 +1,117 @@
+# $schema: ./src/citadelle/schema/citadelle.schema.json
+version: 1
+
+instance:
+  name: citadelle
+  deployment: new
+
+installation:
+  operator_user: admin
+  service_user: svc-citadelle
+  service_uid: null
+  directory: /opt/citadelle
+  data_directory: /srv/citadelle
+  required_mounts: []
+  proxy_subnet: 172.30.0.0/16
+  docker_rootless: true
+  ssh:
+    enabled: true
+    password_authentication: false
+    authorized_keys:
+      - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPTQ3GWczEohY8TvzuTtOH4J1kHFwbizs9YPOIH1rIgQ admin@main-workstation
+  automatic_updates:
+    enabled: true
+    time: "02:00"
+    automatic_reboot: false
+  docker:
+    dns:
+      - 1.1.1.1
+      - 9.9.9.9
+    logging:
+      driver: json-file
+      max_size: 10m
+      max_file: 3
+
+network:
+  ddns:
+    enabled: false
+    provider: null
+    hostname: null
+    service_user: svc-citadelle-ddns
+    interval_minutes: 5
+  wireguard:
+    interface: wg0
+    address: 10.8.0.1/24
+    listen_port: 51820
+    public_endpoint: 192.168.1.10:51820
+    client_dns: 10.8.0.1
+    peers:
+      - id: main-workstation
+        public_key: dvBZ2CZKftBW3DygXSnfvwZgDc7dQ4XHdCeyuuxSbVY=
+        address: 10.8.0.2/32
+
+access:
+  scope: vpn
+  trusted_proxies:
+    - 172.30.0.0/16
+  tls:
+    mode: "off"
+
+services:
+  nextcloud:
+    enabled: true
+    endpoint: http://10.8.0.1:8080
+    admin_user: admin
+    applications:
+      bookmarks:
+        enabled: false
+      calendar:
+        enabled: false
+      contacts:
+        enabled: false
+      photos:
+        enabled: false
+    disabled_applications: []
+  vaultwarden:
+    enabled: true
+    purge: false
+    endpoint: http://10.8.0.1:8081
+    # Leave true until the first account is created, then set to false.
+    signups_allowed: true
+  uptime_kuma:
+    enabled: false
+    purge: false
+    endpoint: null
+  mcp:
+    enabled: false
+    purge: false
+    endpoint: null
+    nextcloud_username: admin
+  appapi:
+    enabled: false
+    purge: false
+  lucarne:
+    enabled: false
+    purge: false
+
+backup:
+  enabled: true
+  repository: /mnt/backup/restic
+  retention:
+    daily: 7
+    weekly: 4
+    monthly: 12
+    yearly: 100
+
+# Citadelle provides no mail server. System mail and the accounts of the
+# Nextcloud Mail app use external providers.
+mail:
+  # security values:
+  # - auto: SMTP connection that switches to STARTTLS automatically when the
+  #   server advertises it, usually on port 587;
+  # - ssl: implicit TLS, usually on port 465.
+  system:
+    enabled: false
+    sender: null
+    smtp: null
+  accounts: []

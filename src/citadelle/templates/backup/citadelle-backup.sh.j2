@@ -1,0 +1,146 @@
+#!/bin/sh
+set -eu
+
+export RESTIC_REPOSITORY={{ config.backup.repository | shellquote }}
+export RESTIC_PASSWORD_FILE=/etc/citadelle/restic-password
+SERVICE_USER={{ config.installation.service_user | shellquote }}
+INSTALL_DIR={{ install_directory | shellquote }}
+RESTIC_INSTANCE_TAG={{ ('instance-' ~ config.instance.name) | shellquote }}
+
+as_service() (
+	as_service_uid=$(id -u "$SERVICE_USER") || exit 1
+	as_service_home=$(getent passwd "$SERVICE_USER" | cut -d: -f6)
+	[ -n "$as_service_home" ] || exit 1
+	exec runuser --user "$SERVICE_USER" -- env \
+		HOME="$as_service_home" USER="$SERVICE_USER" LOGNAME="$SERVICE_USER" \
+		XDG_RUNTIME_DIR="/run/user/$as_service_uid" \
+		DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$as_service_uid/bus" \
+		DOCKER_HOST="unix:///run/user/$as_service_uid/docker.sock" \
+		PATH=/usr/local/bin:/usr/bin:/bin "$@"
+)
+
+as_service_shell() {
+	as_service /bin/sh -lc "$1"
+}
+
+command -v flock >/dev/null 2>&1 \
+	|| { echo "Error: flock is required to lock the backup" >&2; exit 1; }
+exec 9>/run/lock/citadelle-operation.lock
+flock -w 600 9 \
+	|| { echo "Error: another Citadelle operation is already in progress" >&2; exit 1; }
+
+managed_volume_paths=$(
+	for managed_container in caddy nc_app_lucarne; do
+		as_service /usr/bin/docker inspect \
+			--format '{% raw %}{{range .Mounts}}{{if .Name}}{{println .Source}}{{end}}{{end}}{% endraw %}' \
+			"$managed_container" 2>/dev/null || true
+	done
+)
+lucarne_volume_path=$(
+	as_service /usr/bin/docker inspect \
+		--format '{% raw %}{{range .Mounts}}{{if .Name}}{{println .Source}}{{end}}{{end}}{% endraw %}' \
+		nc_app_lucarne 2>/dev/null | sed -n '1p' || true
+)
+
+set --
+for backup_path in \
+	{{ (data_directory ~ '/nextcloud') | shellquote }} \
+	{{ (data_directory ~ '/vaultwarden') | shellquote }} \
+	{{ (data_directory ~ '/uptime-kuma') | shellquote }} \
+	{{ install_directory | shellquote }} \
+	/etc/wireguard \
+	/etc/citadelle; do
+	[ ! -e "$backup_path" ] || set -- "$@" "$backup_path"
+done
+for backup_path in $managed_volume_paths; do
+	[ ! -e "$backup_path" ] || set -- "$@" "$backup_path"
+done
+[ "$#" -gt 0 ]
+if [ -n "$lucarne_volume_path" ]; then
+	set -- --exclude "$lucarne_volume_path/downloads" "$@"
+fi
+
+stopped_projects=
+stopped_containers=
+
+restart_stopped_services() {
+	restart_failed=false
+	for project in $stopped_projects; do
+		if ! as_service_shell \
+			"cd '$INSTALL_DIR/$project' && docker compose start"; then
+			restart_failed=true
+		fi
+	done
+	for container in $stopped_containers; do
+		if ! as_service /usr/bin/docker start "$container" \
+			>/dev/null; then
+			restart_failed=true
+		fi
+	done
+	[ "$restart_failed" = false ]
+}
+
+recover_after_backup_failure() {
+	status=$1
+	trap - 0 HUP INT TERM
+	if ! restart_stopped_services; then
+		echo "Warning: some services could not be restarted" >&2
+	fi
+	exit "$status"
+}
+
+stop_project_for_backup() {
+	project=$1
+	[ -f "$INSTALL_DIR/$project/compose.yml" ] || return 0
+	running=$(as_service_shell \
+		"cd '$INSTALL_DIR/$project' && docker compose ps --status running --quiet")
+	[ -n "$running" ] || return 0
+	stopped_projects="$project $stopped_projects"
+	as_service_shell \
+		"cd '$INSTALL_DIR/$project' && docker compose stop --timeout 60"
+}
+
+stop_container_for_backup() {
+	container=$1
+	if as_service /usr/bin/docker inspect \
+		--format '{% raw %}{{.State.Running}}{% endraw %}' "$container" 2>/dev/null \
+		| grep -Fxq true; then
+		stopped_containers="$container $stopped_containers"
+		as_service /usr/bin/docker stop --timeout 60 "$container"
+	fi
+}
+
+trap 'recover_after_backup_failure $?' 0
+trap 'recover_after_backup_failure 129' HUP
+trap 'recover_after_backup_failure 130' INT
+trap 'recover_after_backup_failure 143' TERM
+
+as_service /usr/bin/docker info >/dev/null 2>&1 \
+	|| { echo "Error: rootless Docker is not operational" >&2; exit 1; }
+
+stop_project_for_backup caddy
+stop_project_for_backup nextcloud-mcp-server
+stop_container_for_backup nc_app_lucarne
+stop_project_for_backup uptime-kuma
+stop_project_for_backup vaultwarden
+stop_project_for_backup nextcloud
+
+restic backup \
+	--tag citadelle \
+	--tag "$RESTIC_INSTANCE_TAG" \
+	--tag scheduled \
+	"$@"
+
+if ! restart_stopped_services; then
+	echo "Error: some services could not be restarted after the backup" >&2
+	exit 1
+fi
+trap - 0 HUP INT TERM
+
+restic forget \
+	--tag "citadelle,$RESTIC_INSTANCE_TAG" \
+	--keep-daily {{ config.backup.retention.daily }} \
+	--keep-weekly {{ config.backup.retention.weekly }} \
+	--keep-monthly {{ config.backup.retention.monthly }} \
+	--keep-yearly {{ config.backup.retention.yearly }} \
+	--prune

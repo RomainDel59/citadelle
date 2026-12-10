@@ -1,0 +1,218 @@
+#!/bin/sh
+set -eu
+
+INSTALL_DIR={{ install_directory | shellquote }}
+SERVICE_USER={{ config.installation.service_user | shellquote }}
+ADMIN_USER={{ services.nextcloud.admin_user | shellquote }}
+ADMIN_PASSWORD={{ secret.nextcloud.admin_password | shellquote }}
+NEXTCLOUD_URL={{ nextcloud_url | shellquote }}
+PHASE=${1:-configure}
+case "$PHASE" in
+	configure|remove) ;;
+	*) echo "Unknown Nextcloud phase: $PHASE" >&2; exit 2 ;;
+esac
+{% if services.appapi.enabled %}APPAPI_SHARED_KEY={{ secret.nextcloud.appapi_shared_key | shellquote }}
+{% endif %}
+{% if config.mail.system.enabled %}SYSTEM_SMTP_PASSWORD={{ secret.mail.system.smtp_password | shellquote }}
+{% endif %}
+
+as_service() (
+	as_service_uid=$(id -u "$SERVICE_USER") || exit 1
+	as_service_home=$(getent passwd "$SERVICE_USER" | cut -d: -f6)
+	[ -n "$as_service_home" ] || exit 1
+	exec runuser --user "$SERVICE_USER" -- env \
+		HOME="$as_service_home" USER="$SERVICE_USER" LOGNAME="$SERVICE_USER" \
+		XDG_RUNTIME_DIR="/run/user/$as_service_uid" \
+		DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$as_service_uid/bus" \
+		DOCKER_HOST="unix:///run/user/$as_service_uid/docker.sock" \
+		PATH=/usr/local/bin:/usr/bin:/bin "$@"
+)
+
+service_docker() {
+	as_service /usr/bin/docker "$@"
+}
+
+occ() {
+	service_docker exec --user www-data nextcloud php /var/www/html/occ "$@"
+}
+
+if [ "$PHASE" = configure ]; then
+# The Nextcloud image installs or upgrades Nextcloud when its container
+# starts; occ answers before that is finished, so wait for its final state.
+nextcloud_ready() {
+	nextcloud_status=$(occ status --output=json 2>/dev/null) || return 1
+	printf '%s\n' "$nextcloud_status" | grep -F '"installed":true' >/dev/null \
+		&& printf '%s\n' "$nextcloud_status" | grep -F '"needsDbUpgrade":false' >/dev/null
+}
+attempt=0
+until nextcloud_ready; do
+	attempt=$((attempt + 1))
+	[ "$attempt" -le 360 ] || { echo "Nextcloud is not installed or upgraded after 30 minutes" >&2; exit 1; }
+	sleep 5
+done
+
+occ background:cron
+{% if config.access.tls.mode == 'internal' %}
+# Nextcloud uses its own certificate bundle for outgoing requests, such as
+# AppAPI heartbeats: Caddy's internal authority must be imported into it.
+service_docker cp {{ (data_directory ~ '/nextcloud/caddy-ca/caddy-root.crt') | shellquote }} \
+	nextcloud:/tmp/citadelle-caddy-root.crt
+occ security:certificates:import /tmp/citadelle-caddy-root.crt
+service_docker exec nextcloud rm -f /tmp/citadelle-caddy-root.crt
+{% endif %}
+if occ app:list | grep -E '^[[:space:]]+- mail:' >/dev/null; then
+	occ app:enable mail
+else
+	occ app:install mail
+fi
+
+{% for application in nextcloud_applications %}{% if application.enabled %}if occ app:list --enabled | grep -E '^[[:space:]]+- {{ application.id }}:' >/dev/null; then
+	:
+elif occ app:list --disabled | grep -E '^[[:space:]]+- {{ application.id }}:' >/dev/null; then
+	occ app:enable {{ application.id }}
+else
+{% if not application.installable %}	echo "Nextcloud {{ application.label }}, shipped with the image, is missing" >&2
+	exit 1
+{% else %}	occ app:install {{ application.id }}
+{% endif %}fi
+{% else %}if occ app:list --enabled | grep -E '^[[:space:]]+- {{ application.id }}:' >/dev/null; then
+	occ app:disable {{ application.id }}
+fi
+{% endif %}{% endfor %}
+{% for app_id in services.nextcloud.disabled_applications %}if occ app:list --enabled | grep -E '^[[:space:]]+- {{ app_id }}:' >/dev/null; then
+	occ app:disable {{ app_id }}
+elif ! occ app:list --disabled | grep -E '^[[:space:]]+- {{ app_id }}:' >/dev/null; then
+	echo "Warning: Nextcloud {{ app_id }} is missing" >&2
+fi
+{% endfor %}
+# App Store apps cannot be pinned to a version: update every enabled app to
+# its latest version compatible with this Nextcloud.
+occ app:update --all
+
+{% if config.mail.system.enabled %}
+occ config:system:set mail_smtpmode --value=smtp
+occ config:system:set mail_sendmailmode --value=smtp
+occ config:system:set mail_from_address --value={{ system_mail_from_address | shellquote }}
+occ config:system:set mail_domain --value={{ system_mail_domain | shellquote }}
+occ config:system:set mail_smtphost --value={{ config.mail.system.smtp.host | shellquote }}
+occ config:system:set mail_smtpport --type=integer --value={{ config.mail.system.smtp.port }}
+occ config:system:set mail_smtpsecure --value={{ ('ssl' if config.mail.system.smtp.security == 'ssl' else '') | shellquote }}
+{% if config.mail.system.smtp.authentication %}occ config:system:set mail_smtpauth --type=boolean --value=true
+occ config:system:set mail_smtpname --value={{ config.mail.system.smtp.username | shellquote }}
+occ config:system:set mail_smtppassword --value="$SYSTEM_SMTP_PASSWORD"
+{% else %}occ config:system:set mail_smtpauth --type=boolean --value=false
+occ config:system:delete mail_smtpname >/dev/null 2>&1 || true
+occ config:system:delete mail_smtppassword >/dev/null 2>&1 || true
+{% endif %}{% else %}
+occ config:system:set mail_smtpmode --value=null
+{% endif %}
+
+{% if services.appapi.enabled %}
+occ app:enable app_api || true
+if ! occ app_api:daemon:list | grep -F harp_citadelle >/dev/null; then
+	occ app_api:daemon:register harp_citadelle "HaRP Citadelle" \
+		docker-install http appapi-harp:8780 "$NEXTCLOUD_URL" \
+		--net proxy --harp --harp_frp_address appapi-harp:8782 \
+		--harp_shared_key "$APPAPI_SHARED_KEY" --set-default --compute_device=cpu
+fi
+{% endif %}
+
+{% if services.lucarne.enabled %}
+LUCARNE_MINIMUM_VERSION={{ versions.lucarne.minimum_version | shellquote }}
+lucarne_line=$(occ app_api:app:list | grep -E '^[[:space:]]*lucarne[[:space:]]+\(' || true)
+# Deploying Lucarne may hang, for example when Nextcloud cannot reach it:
+# limit the wait instead of blocking the installation.
+occ_lucarne_deploy() {
+	lucarne_status=0
+	service_docker exec --user www-data nextcloud \
+		timeout {{ lucarne_deploy_timeout }} php /var/www/html/occ "$@" \
+		|| lucarne_status=$?
+	if [ "$lucarne_status" -eq 124 ]; then
+		echo "Lucarne is not ready after {{ lucarne_deploy_timeout // 60 }} minutes; check the AppAPI and HaRP logs, then run the installation again" >&2
+		exit 1
+	fi
+	[ "$lucarne_status" -eq 0 ] || exit "$lucarne_status"
+}
+if [ -z "$lucarne_line" ]; then
+	occ_lucarne_deploy app_api:app:register lucarne harp_citadelle --wait-finish
+	lucarne_line=$(occ app_api:app:list | grep -E '^[[:space:]]*lucarne[[:space:]]+\(' || true)
+fi
+lucarne_version=$(printf '%s\n' "$lucarne_line" \
+	| sed -n 's/^.*):[[:space:]]*\([^[:space:]]*\).*$/\1/p')
+if [ -z "$lucarne_version" ] \
+	|| ! dpkg --compare-versions "$lucarne_version" ge "$LUCARNE_MINIMUM_VERSION"; then
+	occ_lucarne_deploy app_api:app:update lucarne --wait-finish
+	lucarne_line=$(occ app_api:app:list | grep -E '^[[:space:]]*lucarne[[:space:]]+\(' || true)
+	lucarne_version=$(printf '%s\n' "$lucarne_line" \
+		| sed -n 's/^.*):[[:space:]]*\([^[:space:]]*\).*$/\1/p')
+fi
+[ -n "$lucarne_version" ] \
+	&& dpkg --compare-versions "$lucarne_version" ge "$LUCARNE_MINIMUM_VERSION" \
+	|| { echo "Lucarne $LUCARNE_MINIMUM_VERSION or later is required" >&2; exit 1; }
+occ app_api:app:enable lucarne
+if service_docker container inspect nc_app_lucarne >/dev/null 2>&1; then
+	service_docker start nc_app_lucarne >/dev/null
+fi
+{% endif %}
+
+{% if services.mcp.enabled and not secret.mcp.nextcloud_app_password %}
+current_token=$(sed -n 's/^NEXTCLOUD_PASSWORD=//p' \
+	"$INSTALL_DIR/nextcloud-mcp-server/nextcloud-mcp-server.env" | head -n 1)
+if [ -z "$current_token" ]; then
+	token=$(service_docker exec -e "NC_PASS=$ADMIN_PASSWORD" --user www-data \
+		nextcloud php /var/www/html/occ user:auth-tokens:add "$ADMIN_USER" \
+		--password-from-env --name MCP --no-interaction | tail -n 1)
+	[ -n "$token" ] || { echo "Unable to create the MCP password" >&2; exit 1; }
+	sed -i "s|^NEXTCLOUD_PASSWORD=.*|NEXTCLOUD_PASSWORD=$token|" \
+		"$INSTALL_DIR/nextcloud-mcp-server/nextcloud-mcp-server.env"
+	sed -i "s|^    nextcloud_app_password:.*|    nextcloud_app_password: $token|" \
+		"$INSTALL_DIR/citadelle.secrets.yml"
+fi
+{% endif %}
+
+{% for account in config.mail.accounts %}
+if ! occ mail:account:export "$ADMIN_USER" | grep -F {{ account.email | shellquote }} >/dev/null; then
+	occ mail:account:create-imap \
+		"$ADMIN_USER" \
+		{{ account.display_name | shellquote }} \
+		{{ account.email | shellquote }} \
+		{{ account.imap.host | shellquote }} \
+		{{ account.imap.port }} \
+		{{ account.imap.security | shellquote }} \
+		{{ account.imap.username | shellquote }} \
+		{{ secret.mail.accounts[account.id].imap_password | shellquote }} \
+		{{ account.smtp.host | shellquote }} \
+		{{ account.smtp.port }} \
+		{{ account.smtp.security | shellquote }} \
+		{{ account.smtp.username | shellquote }} \
+		{{ secret.mail.accounts[account.id].smtp_password | shellquote }}
+fi
+{% endfor %}
+exit 0
+fi
+
+{% if not services.appapi.enabled %}if service_docker container inspect appapi-harp >/dev/null 2>&1; then
+	service_docker start appapi-harp >/dev/null
+fi
+{% endif %}
+{% if not services.lucarne.enabled %}appapi_temporarily_enabled=false
+{% if services.lucarne.purge or services.appapi.purge %}if ! occ app:list --enabled | grep -E '^[[:space:]]+- app_api:' >/dev/null \
+	&& occ app:list --disabled | grep -E '^[[:space:]]+- app_api:' >/dev/null; then
+	occ app:enable app_api
+	appapi_temporarily_enabled=true
+fi
+{% endif %}if occ app:list --enabled | grep -E '^[[:space:]]+- app_api:' >/dev/null; then
+	lucarne_line=$(occ app_api:app:list \
+		| grep -E '^[[:space:]]*lucarne[[:space:]]+\(' || true)
+	if [ -n "$lucarne_line" ]; then
+{% if services.lucarne.purge %}		occ app_api:app:unregister --rm-data lucarne
+{% else %}		occ app_api:app:unregister lucarne
+{% endif %}	fi
+{% if services.appapi.purge %}	if occ app_api:daemon:list | grep -F harp_citadelle >/dev/null; then
+		occ app_api:daemon:unregister harp_citadelle
+	fi
+{% endif %}fi
+if [ "$appapi_temporarily_enabled" = true ]; then
+	occ app:disable app_api
+fi
+{% endif %}

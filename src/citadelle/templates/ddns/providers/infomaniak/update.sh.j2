@@ -1,0 +1,29 @@
+#!/bin/sh
+set -eu
+
+: "${DDNS_HOST:?}"
+: "${DDNS_USERNAME:?}"
+: "${DDNS_PASSWORD:?}"
+
+escape_curl_config() {
+	sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+escaped_username=$(printf '%s' "$DDNS_USERNAME" | escape_curl_config)
+escaped_password=$(printf '%s' "$DDNS_PASSWORD" | escape_curl_config)
+
+response=$(
+	{
+		printf '%s\n' 'silent' 'show-error' 'fail-with-body' 'ipv4'
+		printf 'user = "%s:%s"\n' "$escaped_username" "$escaped_password"
+		printf 'url = "https://infomaniak.com/nic/update?hostname=%s"\n' "$DDNS_HOST"
+	} | curl --config -
+)
+
+case "$response" in
+	good*|nochg*) printf '%s\n' "$response" ;;
+	*)
+		printf 'Unexpected Infomaniak DDNS response: %s\n' "$response" >&2
+		exit 1
+		;;
+esac
