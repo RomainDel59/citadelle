@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+
+RULESET=/etc/citadelle/firewall.nft
+
+[ -r "$RULESET" ] || {
+	echo "Citadelle rules missing: $RULESET" >&2
+	exit 1
+}
+
+nft delete table inet citadelle 2>/dev/null || true
+nft -f "$RULESET"

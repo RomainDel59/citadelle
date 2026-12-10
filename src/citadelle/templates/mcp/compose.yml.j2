@@ -1,0 +1,13 @@
+services:
+  nextcloud-mcp-server:
+    image: {{ versions.images.nextcloud_mcp_server }}
+    container_name: nextcloud-mcp-server
+    restart: unless-stopped
+    networks:
+      - proxy
+    env_file:
+      - nextcloud-mcp-server.env
+
+networks:
+  proxy:
+    external: true

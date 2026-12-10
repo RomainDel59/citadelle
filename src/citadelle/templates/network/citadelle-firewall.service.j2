@@ -1,0 +1,13 @@
+[Unit]
+Description=Citadelle network filtering
+Requires=wg-quick@{{ config.network.wireguard.interface }}.service
+After=network-online.target nftables.service wg-quick@{{ config.network.wireguard.interface }}.service
+Before=ssh.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/citadelle-firewall-apply
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

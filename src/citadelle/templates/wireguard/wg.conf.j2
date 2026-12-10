@@ -1,0 +1,11 @@
+[Interface]
+Address = {{ config.network.wireguard.address }}
+ListenPort = {{ config.network.wireguard.listen_port }}
+PrivateKey = {{ secret.wireguard.server_private_key }}
+
+{% for peer in config.network.wireguard.peers %}[Peer]
+# {{ peer.id }}
+PublicKey = {{ peer.public_key }}
+AllowedIPs = {{ peer.address }}
+
+{% endfor %}

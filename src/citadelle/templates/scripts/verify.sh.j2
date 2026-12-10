@@ -1,0 +1,235 @@
+#!/bin/sh
+set -eu
+
+INSTALL_DIR={{ install_directory | shellquote }}
+SERVICE_USER={{ config.installation.service_user | shellquote }}
+WIREGUARD_INTERFACE={{ config.network.wireguard.interface | shellquote }}
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+BUNDLE_DIR=$(dirname -- "$SCRIPT_DIR")
+{% if services.vaultwarden.enabled %}VAULTWARDEN_ADMIN_TOKEN_HASH={{ secret.vaultwarden.admin_token_hash | shellquote }}
+{% endif %}
+PHASE=${1:-final}
+case "$PHASE" in
+	pre-purge|final) ;;
+	*) echo "Unknown verification phase: $PHASE" >&2; exit 2 ;;
+esac
+READINESS_RETRY_SECONDS=5
+READINESS_TIMEOUT_SECONDS=600
+READINESS_DEADLINE=$(($(date +%s) + READINESS_TIMEOUT_SECONDS))
+
+fail() {
+	echo "Verification error: $*" >&2
+	exit 1
+}
+
+as_service() (
+	as_service_uid=$(id -u "$SERVICE_USER") || exit 1
+	as_service_home=$(getent passwd "$SERVICE_USER" | cut -d: -f6)
+	[ -n "$as_service_home" ] || exit 1
+	exec runuser --user "$SERVICE_USER" -- env \
+		HOME="$as_service_home" USER="$SERVICE_USER" LOGNAME="$SERVICE_USER" \
+		XDG_RUNTIME_DIR="/run/user/$as_service_uid" \
+		DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$as_service_uid/bus" \
+		DOCKER_HOST="unix:///run/user/$as_service_uid/docker.sock" \
+		PATH=/usr/local/bin:/usr/bin:/bin "$@"
+)
+
+as_service_shell() {
+	as_service /bin/sh -lc "$1"
+}
+
+service_docker() {
+	as_service /usr/bin/docker "$@"
+}
+
+occ() {
+	service_docker exec --user www-data nextcloud php /var/www/html/occ "$@"
+}
+
+wait_before_readiness_retry() {
+	[ "$(date +%s)" -lt "$READINESS_DEADLINE" ] || return 1
+	sleep "$READINESS_RETRY_SECONDS"
+}
+
+check_compose() {
+	service=$1
+	until as_service_shell \
+		"cd '$INSTALL_DIR/$service' && \
+		docker compose config --quiet && \
+		expected=\$(docker compose config --services | LC_ALL=C sort) && \
+		running=\$(docker compose ps --status running --services | LC_ALL=C sort) && \
+		[ -n \"\$expected\" ] && [ \"\$expected\" = \"\$running\" ]"; do
+		wait_before_readiness_retry \
+			|| fail "the containers of project $service are not ready after 10 minutes"
+	done
+}
+
+check_container_absent() {
+	container=$1
+	if service_docker container inspect "$container" >/dev/null 2>&1; then
+		fail "the disabled container $container still exists"
+	fi
+}
+
+check_healthy_container() {
+	container=$1
+	until [ "$(service_docker container inspect \
+		--format '{% raw %}{{.State.Status}}:{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}{% endraw %}' \
+		"$container" 2>/dev/null || true)" = running:healthy ]; do
+		wait_before_readiness_retry \
+			|| fail "the container $container is not running and healthy after 10 minutes"
+	done
+}
+
+systemctl is-active --quiet "wg-quick@$WIREGUARD_INTERFACE.service" \
+	|| fail "WireGuard is not active"
+wg show "$WIREGUARD_INTERFACE" >/dev/null 2>&1 \
+	|| fail "the WireGuard interface $WIREGUARD_INTERFACE is not operational"
+ip -o -4 address show dev "$WIREGUARD_INTERFACE" \
+	| awk '{print $4}' | grep -Fxq {{ config.network.wireguard.address | shellquote }} \
+	|| fail "the expected WireGuard address is not configured"
+
+systemctl is-active --quiet citadelle-firewall.service \
+	|| fail "the Citadelle firewall is not active"
+nft list table inet citadelle >/dev/null 2>&1 \
+	|| fail "the Citadelle firewall rules are missing"
+systemctl is-active --quiet dnsmasq.service \
+	|| fail "the Citadelle internal DNS is not active"
+
+check_compose nextcloud
+check_compose caddy
+{% if services.vaultwarden.enabled %}check_compose vaultwarden
+python3 "$BUNDLE_DIR/scripts/configure-vaultwarden.py" check \
+	{{ (data_directory ~ '/vaultwarden/config.json') | shellquote }} \
+	|| fail "config.json overrides the Vaultwarden configuration managed by Citadelle"
+[ "$(service_docker exec vaultwarden printenv SIGNUPS_ALLOWED)" = {{ ('true' if services.vaultwarden.signups_allowed else 'false') | shellquote }} ] \
+	|| fail "the Vaultwarden signup policy is incorrect"
+[ "$(service_docker exec vaultwarden printenv ADMIN_TOKEN)" = "$VAULTWARDEN_ADMIN_TOKEN_HASH" ] \
+	|| fail "the Vaultwarden admin token hash is incorrect"
+{% else %}if [ "$PHASE" = final ]; then
+	check_container_absent vaultwarden
+fi
+{% endif %}{% if services.uptime_kuma.enabled %}check_compose uptime-kuma
+{% else %}if [ "$PHASE" = final ]; then
+	check_container_absent uptime-kuma
+fi
+{% endif %}{% if services.mcp.enabled %}check_compose nextcloud-mcp-server
+{% else %}if [ "$PHASE" = final ]; then
+	check_container_absent nextcloud-mcp-server
+fi
+{% endif %}{% if not services.appapi.enabled %}if [ "$PHASE" = final ]; then
+	check_container_absent appapi-harp
+fi
+{% endif %}
+
+nextcloud_status=$(occ status --output=json | tr -d '[:space:]')
+printf '%s\n' "$nextcloud_status" | grep -Fq '"installed":true' \
+	|| fail "Nextcloud is not installed"
+printf '%s\n' "$nextcloud_status" | grep -Fq '"maintenance":false' \
+	|| fail "Nextcloud is in maintenance mode"
+printf '%s\n' "$nextcloud_status" | grep -Fq '"needsDbUpgrade":false' \
+	|| fail "the Nextcloud database needs an upgrade"
+{% if config.access.tls.mode == 'internal' %}occ security:certificates | grep -Fq citadelle-caddy-root.crt \
+	|| fail "Nextcloud does not trust the Caddy internal certificate authority"
+{% endif %}
+enabled_apps=$(occ app:list --enabled)
+printf '%s\n' "$enabled_apps" | grep -Eq '^[[:space:]]+- mail:' \
+	|| fail "Nextcloud Mail is not enabled"
+{% for application in nextcloud_applications %}{% if application.enabled %}printf '%s\n' "$enabled_apps" | grep -Eq '^[[:space:]]+- {{ application.id }}:' \
+	|| fail "Nextcloud {{ application.label }} is not enabled"
+{% else %}if printf '%s\n' "$enabled_apps" | grep -Eq '^[[:space:]]+- {{ application.id }}:'; then
+	fail "Nextcloud {{ application.label }} should be disabled"
+fi
+{% endif %}{% endfor %}
+{% for app_id in services.nextcloud.disabled_applications %}if printf '%s\n' "$enabled_apps" | grep -Eq '^[[:space:]]+- {{ app_id }}:'; then
+	fail "Nextcloud {{ app_id }} should be disabled"
+fi
+{% endfor %}
+{% if config.mail.system.enabled %}[ "$(occ config:system:get mail_smtpmode)" = smtp ] \
+	|| fail "the Nextcloud system mail does not use SMTP"
+[ "$(occ config:system:get mail_from_address)" = {{ system_mail_from_address | shellquote }} ] \
+	|| fail "the system mail sender address is incorrect"
+[ "$(occ config:system:get mail_domain)" = {{ system_mail_domain | shellquote }} ] \
+	|| fail "the system mail sender domain is incorrect"
+[ "$(occ config:system:get mail_smtphost)" = {{ config.mail.system.smtp.host | shellquote }} ] \
+	|| fail "the system mail SMTP server is incorrect"
+[ "$(occ config:system:get mail_smtpport)" = {{ config.mail.system.smtp.port }} ] \
+	|| fail "the system mail SMTP port is incorrect"
+[ "$(occ config:system:get mail_smtpsecure)" = {{ ('ssl' if config.mail.system.smtp.security == 'ssl' else '') | shellquote }} ] \
+	|| fail "the system mail SMTP security is incorrect"
+{% if config.mail.system.smtp.authentication %}[ "$(occ config:system:get mail_smtpname)" = {{ config.mail.system.smtp.username | shellquote }} ] \
+	|| fail "the system mail SMTP user is incorrect"
+[ -n "$(occ config:system:get mail_smtppassword)" ] \
+	|| fail "the system mail SMTP password is missing"
+{% endif %}{% else %}[ "$(occ config:system:get mail_smtpmode)" = null ] \
+	|| fail "the Nextcloud system mail should be disabled"
+{% endif %}
+{% if services.appapi.enabled %}printf '%s\n' "$enabled_apps" | grep -Eq '^[[:space:]]+- app_api:' \
+	|| fail "Nextcloud AppAPI is not enabled"
+occ app_api:daemon:list | grep -Fq harp_citadelle \
+	|| fail "the AppAPI daemon HaRP Citadelle is not registered"
+{% endif %}{% if services.lucarne.enabled %}lucarne_line=$(occ app_api:app:list \
+	| grep -E '^[[:space:]]*lucarne[[:space:]]+\(' || true)
+[ -n "$lucarne_line" ] || fail "Lucarne is not installed"
+lucarne_version=$(printf '%s\n' "$lucarne_line" \
+	| sed -n 's/^.*):[[:space:]]*\([^[:space:]]*\).*$/\1/p')
+[ -n "$lucarne_version" ] \
+	&& dpkg --compare-versions "$lucarne_version" ge {{ versions.lucarne.minimum_version | shellquote }} \
+	|| fail "the Lucarne version is lower than {{ versions.lucarne.minimum_version }}"
+check_healthy_container nc_app_lucarne
+{% else %}if [ "$PHASE" = final ] \
+	&& printf '%s\n' "$enabled_apps" | grep -Eq '^[[:space:]]+- app_api:'; then
+	if occ app_api:app:list | grep -Eq '^[[:space:]]*lucarne[[:space:]]+\('; then
+		fail "Lucarne is still registered although it is disabled"
+	fi
+fi
+{% endif %}
+
+service_docker exec nextcloud-cron getent ahosts example.com >/dev/null \
+	|| fail "the Nextcloud Cron container has no outbound network access"
+
+{% for site in web_services %}
+while :; do
+	http_status=$(curl --silent --show-error --head --output /dev/null --write-out '%{http_code}' --max-time 15{% if site.host and site.host != wireguard_server_ip %} --resolve {{ (site.host ~ ':' ~ site.port ~ ':' ~ wireguard_server_ip) | shellquote }}{% endif %}{% if config.access.tls.mode == 'internal' %} --insecure{% endif %} {{ site.address | shellquote }}) || http_status=
+	case "$http_status" in
+		2??|3??|4??) break ;;
+	esac
+	wait_before_readiness_retry \
+		|| fail "the service {{ site.name }} does not respond correctly after 10 minutes"
+done
+{% endfor %}
+
+{% if config.network.ddns.enabled %}systemctl is-enabled --quiet citadelle-ddns.timer \
+	|| fail "the DDNS timer is not enabled at boot"
+systemctl is-active --quiet citadelle-ddns.timer \
+	|| fail "the DDNS timer is not active"
+[ "$(systemctl show --property=Result --value citadelle-ddns.service)" = success ] \
+	|| fail "the last DDNS update failed"
+{% endif %}
+
+{% if config.backup.enabled %}[ -x /usr/local/sbin/citadelle-backup ] \
+	|| fail "the backup program is missing"
+systemctl cat citadelle-backup.service >/dev/null 2>&1 \
+	|| fail "the backup service is missing"
+RESTIC_REPOSITORY={{ config.backup.repository | shellquote }} \
+	RESTIC_PASSWORD_FILE=/etc/citadelle/restic-password \
+	restic snapshots >/dev/null \
+	|| fail "the Restic repository is not accessible"
+{% endif %}
+
+{% if config.backup.enabled or config.installation.automatic_updates.enabled %}systemctl is-enabled --quiet citadelle-maintenance.timer \
+	|| fail "the maintenance timer is not enabled at boot"
+systemctl is-active --quiet citadelle-maintenance.timer \
+	|| fail "the maintenance timer is not active"
+{% endif %}
+{% if config.installation.automatic_updates.enabled %}[ -x /usr/local/sbin/citadelle-update-system ] \
+	|| fail "the automatic update program is missing"
+[ -r /etc/apt/apt.conf.d/52citadelle-unattended-upgrades ] \
+	|| fail "the automatic updates configuration is missing"
+{% endif %}
+
+if [ "$PHASE" = pre-purge ]; then
+	echo "The retained services are operational; the purge can begin."
+else
+	echo "Citadelle is operational."
+fi

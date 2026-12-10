@@ -1,0 +1,12 @@
+# Managed by Citadelle. Resolution available only inside WireGuard.
+interface={{ config.network.wireguard.interface }}
+bind-dynamic
+listen-address={{ wireguard_server_ip }}
+domain-needed
+bogus-priv
+{% for upstream in config.installation.docker.dns %}
+server={{ upstream }}
+{% endfor %}
+{% for hostname in caddy_aliases %}
+address=/{{ hostname }}/{{ wireguard_server_ip }}
+{% endfor %}

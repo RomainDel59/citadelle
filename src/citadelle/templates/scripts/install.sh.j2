@@ -1,0 +1,849 @@
+#!/bin/sh
+set -eu
+
+BUNDLE_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+INSTALL_DIR={{ install_directory | shellquote }}
+OPERATOR_USER={{ config.installation.operator_user | shellquote }}
+SERVICE_USER={{ config.installation.service_user | shellquote }}
+SERVICE_UID={{ config.installation.service_uid or '' }}
+DEPLOYMENT={{ config.instance.deployment | shellquote }}
+WIREGUARD_INTERFACE={{ config.network.wireguard.interface | shellquote }}
+RESTIC_INSTANCE_TAG={{ ('instance-' ~ config.instance.name) | shellquote }}
+INSTALLATION_COMPLETE_FILE=/etc/citadelle/installation-complete
+DOCKER_PACKAGES={{ docker_packages | shellquote }}
+DOCKER_PACKAGE_NAMES={{ versions.docker_packages | join(' ') | shellquote }}
+{% if config.network.ddns.enabled %}DDNS_USER={{ config.network.ddns.service_user | shellquote }}
+{% endif %}
+
+fail() {
+	echo "Error: $*" >&2
+	exit 1
+}
+
+verify_bundle() {
+	checksum_file="$BUNDLE_DIR/SHA256SUMS"
+	[ -r "$checksum_file" ] || fail "SHA256SUMS integrity file is missing"
+	command -v sha256sum >/dev/null 2>&1 \
+		|| fail "sha256sum is required to verify the bundle"
+
+	invalid_entry=$(cd "$BUNDLE_DIR" \
+		&& find . -mindepth 1 ! -type d ! -type f -print -quit)
+	[ -z "$invalid_entry" ] \
+		|| fail "forbidden file type in the bundle: ${invalid_entry#./}"
+
+	expected_files=$(sed -n 's/^[0-9a-f]\{64\}  //p' "$checksum_file")
+	[ -n "$expected_files" ] || fail "SHA256SUMS file is invalid or empty"
+	expected_files=$(printf '%s\nSHA256SUMS\n' "$expected_files" | LC_ALL=C sort)
+	actual_files=$(cd "$BUNDLE_DIR" \
+		&& find . -type f -print | sed 's|^\./||' | LC_ALL=C sort)
+
+	for expected_file in $expected_files; do
+		printf '%s\n' "$actual_files" | grep -Fqx -- "$expected_file" \
+			|| fail "expected file missing from the bundle: $expected_file"
+	done
+	for actual_file in $actual_files; do
+		printf '%s\n' "$expected_files" | grep -Fqx -- "$actual_file" \
+			|| fail "unexpected file in the bundle: $actual_file"
+	done
+
+	(cd "$BUNDLE_DIR" && sha256sum --check --strict --quiet SHA256SUMS) \
+		|| fail "bundle integrity check failed"
+}
+
+verify_bundle
+
+[ "$(id -u)" -eq 0 ] || fail "installation must be run with sudo/root"
+command -v flock >/dev/null 2>&1 || fail "flock is required to lock operations"
+exec 9>/run/lock/citadelle-operation.lock
+flock -w 600 9 \
+	|| fail "a backup or another Citadelle installation is already in progress"
+
+as_service() (
+	as_service_uid=$(id -u "$SERVICE_USER") || exit 1
+	as_service_home=$(getent passwd "$SERVICE_USER" | cut -d: -f6)
+	[ -n "$as_service_home" ] || exit 1
+	exec runuser --user "$SERVICE_USER" -- env \
+		HOME="$as_service_home" \
+		USER="$SERVICE_USER" \
+		LOGNAME="$SERVICE_USER" \
+		XDG_RUNTIME_DIR="/run/user/$as_service_uid" \
+		DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$as_service_uid/bus" \
+		DOCKER_HOST="unix:///run/user/$as_service_uid/docker.sock" \
+		PATH=/usr/local/bin:/usr/bin:/bin \
+		"$@"
+)
+
+as_service_shell() {
+	as_service /bin/sh -lc "$1"
+}
+
+harden_bundle() {
+	find "$BUNDLE_DIR" -type d -exec chmod 0700 {} +
+	find "$BUNDLE_DIR" -type f -exec chmod 0600 {} +
+	chmod 0700 \
+		"$BUNDLE_DIR/scripts/install.sh" \
+		"$BUNDLE_DIR/scripts/configure-nextcloud.sh" \
+		"$BUNDLE_DIR/scripts/verify.sh"
+}
+
+harden_installed_services() {
+	for relative_directory in $(
+		cd "$BUNDLE_DIR/services" && find . -type d -print
+	); do
+		chmod 0700 "$INSTALL_DIR/$relative_directory"
+	done
+	for relative_file in $(
+		cd "$BUNDLE_DIR/services" && find . -type f -print
+	); do
+		chmod 0600 "$INSTALL_DIR/$relative_file"
+	done
+}
+
+harden_bundle
+
+. /etc/os-release
+[ "${ID:-}" = debian ] && [ "${VERSION_ID:-}" = 13 ] \
+	|| fail "Citadelle only supports Debian 13"
+
+{% for mountpoint in config.installation.required_mounts %}
+findmnt --mountpoint {{ mountpoint | shellquote }} >/dev/null 2>&1 \
+	|| fail "required mount point {{ mountpoint }} is not mounted"
+{% endfor %}
+
+existing_instance=false
+if [ -f "$INSTALLATION_COMPLETE_FILE" ]; then
+	existing_instance=true
+elif [ "$DEPLOYMENT" = adopt ] && [ -f "$INSTALL_DIR/nextcloud/compose.yml" ]; then
+	existing_instance=true
+fi
+
+if [ "$DEPLOYMENT" = adopt ] && [ "$existing_instance" != true ]; then
+	fail "no existing Nextcloud installation was found in adoption mode"
+fi
+{% if services.vaultwarden.purge or services.uptime_kuma.purge or services.mcp.purge or services.appapi.purge or services.lucarne.purge %}
+if [ "$existing_instance" != true ]; then
+	fail "a purge requires an existing instance that can be backed up"
+fi
+{% endif %}
+
+NEXTCLOUD_TARGET_VERSION={{ versions.nextcloud_version | shellquote }}
+NEXTCLOUD_TARGET_MAJOR={{ versions.nextcloud_major }}
+nextcloud_config_file={{ (data_directory ~ '/nextcloud/app/config/config.php') | shellquote }}
+if [ -f "$nextcloud_config_file" ]; then
+	installed_nextcloud_version=$(sed -n \
+		"s/^[[:space:]]*'version'[[:space:]]*=>[[:space:]]*'\([0-9][0-9.]*\)'.*/\1/p" \
+		"$nextcloud_config_file" | sed -n '1p')
+	if [ -n "$installed_nextcloud_version" ]; then
+		installed_nextcloud_release=$(printf '%s\n' "$installed_nextcloud_version" \
+			| cut -d. -f1-3)
+		installed_nextcloud_major=${installed_nextcloud_version%%.*}
+		if dpkg --compare-versions \
+			"$installed_nextcloud_release" gt "$NEXTCLOUD_TARGET_VERSION"; then
+			fail "Nextcloud $installed_nextcloud_release is installed but this bundle provides Nextcloud $NEXTCLOUD_TARGET_VERSION; Nextcloud does not support downgrades. Nothing was changed."
+		fi
+		if [ "$NEXTCLOUD_TARGET_MAJOR" -gt $((installed_nextcloud_major + 1)) ]; then
+			fail "Nextcloud $installed_nextcloud_release is installed but this bundle provides Nextcloud $NEXTCLOUD_TARGET_VERSION; Nextcloud can only be upgraded one major version at a time. First install a Citadelle release that provides Nextcloud $((installed_nextcloud_major + 1)). Nothing was changed."
+		fi
+	fi
+fi
+
+if [ "$existing_instance" = true ]; then
+	[ -n "${SSH_CONNECTION:-}" ] \
+		|| fail "an existing instance must be updated from a WireGuard SSH session"
+	ssh_source=${SSH_CONNECTION%% *}
+	ip route get "$ssh_source" 2>/dev/null \
+		| grep -Eq "dev[[:space:]]+$WIREGUARD_INTERFACE([[:space:]]|$)" \
+		|| fail "the update must be run from a WireGuard SSH session"
+	id "$SERVICE_USER" >/dev/null 2>&1 \
+		|| fail "existing service account $SERVICE_USER not found"
+	if ! command -v restic >/dev/null 2>&1; then
+		apt-get update
+		apt-get install -y restic
+	fi
+	as_service_shell 'docker info >/dev/null 2>&1' \
+		|| fail "existing rootless Docker is not operational"
+
+	stopped_projects=
+	stopped_containers=
+	restart_stopped_projects() {
+		restart_failed=false
+		for project in $stopped_projects; do
+			if ! as_service_shell \
+				"cd '$INSTALL_DIR/$project' && docker compose start"; then
+				restart_failed=true
+			fi
+		done
+		for container in $stopped_containers; do
+			if ! as_service /usr/bin/docker start "$container" \
+				>/dev/null; then
+				restart_failed=true
+			fi
+		done
+		if [ "$restart_failed" = true ]; then
+			printf '%s\n' \
+				"Warning: some previously active services could not be restarted." >&2
+		fi
+		return 0
+	}
+	stop_project_for_backup() {
+		project=$1
+		[ -f "$INSTALL_DIR/$project/compose.yml" ] || return 0
+		if as_service_shell \
+			"cd '$INSTALL_DIR/$project' && docker compose ps --status running --quiet | grep -q ."; then
+			if ! as_service_shell \
+				"cd '$INSTALL_DIR/$project' && docker compose stop"; then
+				restart_stopped_projects
+				fail "could not stop $project before the backup"
+			fi
+			stopped_projects="$project $stopped_projects"
+		fi
+	}
+	stop_container_for_backup() {
+		container=$1
+		if as_service /usr/bin/docker inspect \
+			--format '{% raw %}{{.State.Running}}{% endraw %}' "$container" 2>/dev/null \
+			| grep -Fxq true; then
+			if ! as_service /usr/bin/docker stop "$container"; then
+				restart_stopped_projects
+				fail "could not stop $container before the backup"
+			fi
+			stopped_containers="$container $stopped_containers"
+		fi
+	}
+
+	export RESTIC_REPOSITORY={{ config.backup.repository | shellquote }}
+	export RESTIC_PASSWORD_FILE="$BUNDLE_DIR/host/restic-password"
+	restic snapshots >/dev/null 2>&1 \
+		|| fail "existing Restic repository is inaccessible; no service was stopped"
+
+	stop_project_for_backup caddy
+	stop_project_for_backup nextcloud-mcp-server
+	stop_container_for_backup nc_app_lucarne
+	stop_project_for_backup uptime-kuma
+	stop_project_for_backup vaultwarden
+	stop_project_for_backup nextcloud
+	restart_after_interruption() {
+		trap - HUP INT TERM
+		restart_stopped_projects
+		exit 130
+	}
+	trap restart_after_interruption HUP INT TERM
+
+	managed_volume_paths=$(
+		for managed_container in caddy nc_app_lucarne; do
+			as_service /usr/bin/docker inspect \
+				--format '{% raw %}{{range .Mounts}}{{if .Name}}{{println .Source}}{{end}}{{end}}{% endraw %}' \
+				"$managed_container" 2>/dev/null || true
+		done
+	)
+	lucarne_volume_path=$(
+		as_service /usr/bin/docker inspect \
+			--format '{% raw %}{{range .Mounts}}{{if .Name}}{{println .Source}}{{end}}{{end}}{% endraw %}' \
+			nc_app_lucarne 2>/dev/null | sed -n '1p' || true
+	)
+	set --
+	for backup_path in \
+		{{ (data_directory ~ '/nextcloud') | shellquote }} \
+		{{ (data_directory ~ '/vaultwarden') | shellquote }} \
+		{{ (data_directory ~ '/uptime-kuma') | shellquote }} \
+		"$INSTALL_DIR" \
+		/etc/wireguard \
+		/etc/citadelle; do
+		[ ! -e "$backup_path" ] || set -- "$@" "$backup_path"
+	done
+	for backup_path in $managed_volume_paths; do
+		[ ! -e "$backup_path" ] || set -- "$@" "$backup_path"
+	done
+	backup_path_count=$#
+	if [ -n "$lucarne_volume_path" ]; then
+		set -- --exclude "$lucarne_volume_path/downloads" "$@"
+	fi
+	if [ "$backup_path_count" -eq 0 ] || ! restic backup \
+		--tag citadelle \
+		--tag "$RESTIC_INSTANCE_TAG" \
+		--tag pre-install \
+		"$@"; then
+		trap - HUP INT TERM
+		restart_stopped_projects
+		fail "pre-installation backup failed; previous services were restarted"
+	fi
+	trap - HUP INT TERM
+	recover_after_installation_failure() {
+		status=$1
+		trap - 0 HUP INT TERM
+		printf '%s\n' \
+			"Installation failed; attempting to restart previously active services." >&2
+		restart_stopped_projects
+		if [ "$restart_failed" = false ]; then
+			printf '%s\n' \
+				"Previously active services were restarted." >&2
+		fi
+		exit "$status"
+	}
+	trap 'recover_after_installation_failure $?' 0
+	trap 'recover_after_installation_failure 129' HUP
+	trap 'recover_after_installation_failure 130' INT
+	trap 'recover_after_installation_failure 143' TERM
+fi
+
+if ! command -v wg >/dev/null 2>&1; then
+	apt-get update
+	apt-get install -y wireguard
+fi
+
+WIREGUARD_CONFIG_DIRECTORY=/etc/wireguard
+WIREGUARD_CONFIG_FILE="$WIREGUARD_CONFIG_DIRECTORY/$WIREGUARD_INTERFACE.conf"
+BUNDLED_WIREGUARD_CONFIG="$BUNDLE_DIR/host/wireguard.conf"
+wireguard_stripped=$(mktemp)
+wg-quick strip "$BUNDLED_WIREGUARD_CONFIG" > "$wireguard_stripped" \
+	|| fail "generated WireGuard configuration is invalid"
+generated_private_key=$(sed -n 's/^[[:space:]]*PrivateKey[[:space:]]*=[[:space:]]*//p' \
+	"$BUNDLED_WIREGUARD_CONFIG" | head -n 1)
+generated_public_key=$(printf '%s\n' "$generated_private_key" | wg pubkey)
+
+wireguard_is_active=false
+if ip link show "$WIREGUARD_INTERFACE" >/dev/null 2>&1; then
+	wireguard_is_active=true
+	current_public_key=$(wg show "$WIREGUARD_INTERFACE" public-key)
+	[ "$current_public_key" = "$generated_public_key" ] \
+		|| fail "provided WireGuard private key does not match the existing interface"
+	ip -o -4 address show dev "$WIREGUARD_INTERFACE" \
+		| awk '{print $4}' | grep -Fxq {{ config.network.wireguard.address | shellquote }} \
+		|| fail "existing WireGuard interface address differs from the configuration"
+	if [ -n "${SSH_CONNECTION:-}" ]; then
+		ssh_source=${SSH_CONNECTION%% *}
+		if ip route get "$ssh_source" 2>/dev/null \
+			| grep -Eq "dev[[:space:]]+$WIREGUARD_INTERFACE([[:space:]]|$)"; then
+			grep -Eq "AllowedIPs[[:space:]]*=[[:space:]]*$ssh_source/32([[:space:],]|$)" \
+				"$wireguard_stripped" \
+				|| fail "current SSH session peer is missing from the generated WireGuard configuration"
+		fi
+	fi
+elif [ "$DEPLOYMENT" = adopt ]; then
+	rm -f "$wireguard_stripped"
+	fail "WireGuard interface $WIREGUARD_INTERFACE is missing in adoption mode"
+fi
+
+install -d -m 0700 "$WIREGUARD_CONFIG_DIRECTORY"
+install -m 0600 "$BUNDLED_WIREGUARD_CONFIG" "$WIREGUARD_CONFIG_FILE"
+if [ "$wireguard_is_active" = true ]; then
+	wg syncconf "$WIREGUARD_INTERFACE" "$wireguard_stripped"
+else
+	systemctl enable --now "wg-quick@$WIREGUARD_INTERFACE"
+fi
+rm -f "$wireguard_stripped"
+wg show "$WIREGUARD_INTERFACE" >/dev/null 2>&1 \
+	|| fail "WireGuard is not operational"
+
+vpn_session=false
+if [ -n "${SSH_CONNECTION:-}" ]; then
+	ssh_source=${SSH_CONNECTION%% *}
+	if ip route get "$ssh_source" 2>/dev/null \
+		| grep -Eq "dev[[:space:]]+$WIREGUARD_INTERFACE([[:space:]]|$)"; then
+		vpn_session=true
+	fi
+fi
+if [ "$vpn_session" != true ]; then
+	if [ -z "${SSH_CONNECTION:-}" ]; then
+		cat >&2 <<EOF
+The SSH session source is not available in the root environment.
+From an SSH connection established over WireGuard, run again with:
+  sudo --preserve-env=SSH_CONNECTION /bin/sh ./scripts/install.sh
+EOF
+		exit 2
+	fi
+	cat >&2 <<EOF
+WireGuard is installed, but this session does not go through $WIREGUARD_INTERFACE.
+Configure a device with the matching file in clients/wireguard/,
+connect to {{ wireguard_server_ip }} over the VPN, then run again:
+  sudo --preserve-env=SSH_CONNECTION /bin/sh ./scripts/install.sh
+No Citadelle service or restrictive firewall has been installed yet.
+EOF
+	exit 2
+fi
+
+apt-get update
+apt-get install -y dnsmasq nftables
+
+DNSMASQ_CONFIG=/etc/dnsmasq.d/citadelle.conf
+dnsmasq_backup=$(mktemp -d)
+had_dnsmasq_config=false
+if [ -e "$DNSMASQ_CONFIG" ]; then
+	cp -a "$DNSMASQ_CONFIG" "$dnsmasq_backup/citadelle.conf"
+	had_dnsmasq_config=true
+fi
+install -m 0644 "$BUNDLE_DIR/host/citadelle-dnsmasq.conf" "$DNSMASQ_CONFIG"
+if ! dnsmasq --test || ! systemctl restart dnsmasq; then
+	if [ "$had_dnsmasq_config" = true ]; then
+		cp -a "$dnsmasq_backup/citadelle.conf" "$DNSMASQ_CONFIG"
+	else
+		rm -f "$DNSMASQ_CONFIG"
+	fi
+	systemctl restart dnsmasq || true
+	rm -f "$dnsmasq_backup/citadelle.conf"
+	rmdir "$dnsmasq_backup"
+	fail "DNS configuration failed; the previous configuration was restored"
+fi
+rm -f "$dnsmasq_backup/citadelle.conf"
+rmdir "$dnsmasq_backup"
+
+FIREWALL_DIRECTORY=/etc/citadelle
+FIREWALL_RULESET="$FIREWALL_DIRECTORY/firewall.nft"
+firewall_backup=$(mktemp -d)
+had_firewall=false
+if nft list table inet citadelle > "$firewall_backup/citadelle.nft" 2>/dev/null; then
+	had_firewall=true
+fi
+firewall_check="$firewall_backup/check.nft"
+sed "s/^table inet citadelle {/table inet citadelle_check_$$ {/" \
+	"$BUNDLE_DIR/host/citadelle-firewall.nft" > "$firewall_check"
+if ! nft -c -f "$firewall_check"; then
+	rm -f "$firewall_check"
+	rm -f "$firewall_backup/citadelle.nft"
+	rmdir "$firewall_backup"
+	fail "generated firewall rules are invalid"
+fi
+rm -f "$firewall_check"
+install -d -m 0700 "$FIREWALL_DIRECTORY"
+install -m 0600 "$BUNDLE_DIR/host/citadelle-firewall.nft" "$FIREWALL_RULESET"
+install -m 0700 "$BUNDLE_DIR/host/citadelle-firewall-apply" \
+	/usr/local/sbin/citadelle-firewall-apply
+install -m 0644 "$BUNDLE_DIR/host/citadelle-firewall.service" \
+	/etc/systemd/system/citadelle-firewall.service
+systemctl daemon-reload
+systemctl enable citadelle-firewall.service
+if ! systemctl restart citadelle-firewall.service; then
+	systemctl disable citadelle-firewall.service || true
+	nft delete table inet citadelle 2>/dev/null || true
+	if [ "$had_firewall" = true ]; then
+		nft -f "$firewall_backup/citadelle.nft" || true
+	fi
+	rm -f "$firewall_backup/citadelle.nft"
+	rmdir "$firewall_backup"
+	fail "Citadelle firewall failed; the previous rules were restored"
+fi
+rm -f "$firewall_backup/citadelle.nft"
+rmdir "$firewall_backup"
+
+{% if config.installation.ssh.enabled %}
+id "$OPERATOR_USER" >/dev/null 2>&1 \
+	|| fail "administrator account $OPERATOR_USER does not exist"
+OPERATOR_HOME=$(getent passwd "$OPERATOR_USER" | cut -d: -f6)
+[ -n "$OPERATOR_HOME" ] \
+	|| fail "home directory of $OPERATOR_USER not found"
+
+if ! command -v sshd >/dev/null 2>&1; then
+	apt-get update
+	apt-get install -y openssh-server
+fi
+
+SSH_DIRECTORY="$OPERATOR_HOME/.ssh"
+AUTHORIZED_KEYS_FILE="$SSH_DIRECTORY/authorized_keys"
+install -d -o "$OPERATOR_USER" -g "$OPERATOR_USER" -m 0700 "$SSH_DIRECTORY"
+if [ ! -e "$AUTHORIZED_KEYS_FILE" ]; then
+	install -o "$OPERATOR_USER" -g "$OPERATOR_USER" -m 0600 \
+		/dev/null "$AUTHORIZED_KEYS_FILE"
+fi
+
+{% for public_key in config.installation.ssh.authorized_keys %}
+public_key={{ public_key | shellquote }}
+key_file=$(mktemp)
+printf '%s\n' "$public_key" > "$key_file"
+if ! ssh-keygen -l -f "$key_file" >/dev/null 2>&1; then
+	rm -f "$key_file"
+	fail "a configured SSH public key is invalid"
+fi
+rm -f "$key_file"
+if ! grep -Fqx -- "$public_key" "$AUTHORIZED_KEYS_FILE"; then
+	printf '%s\n' "$public_key" >> "$AUTHORIZED_KEYS_FILE"
+fi
+{% endfor %}
+chown "$OPERATOR_USER:$OPERATOR_USER" "$AUTHORIZED_KEYS_FILE"
+chmod 0600 "$AUTHORIZED_KEYS_FILE"
+
+{% if not config.installation.ssh.password_authentication %}
+[ -s "$AUTHORIZED_KEYS_FILE" ] \
+	|| fail "cannot disable SSH password authentication without an authorized key"
+ssh-keygen -l -f "$AUTHORIZED_KEYS_FILE" >/dev/null 2>&1 \
+	|| fail "no valid SSH public key for $OPERATOR_USER"
+{% endif %}
+
+SSH_CONFIG_DIRECTORY=/etc/ssh/sshd_config.d
+SSH_CONFIG_FILE="$SSH_CONFIG_DIRECTORY/10-citadelle.conf"
+ssh_config_candidate=$(mktemp)
+cat > "$ssh_config_candidate" <<'EOF'
+PasswordAuthentication {{ 'yes' if config.installation.ssh.password_authentication else 'no' }}
+{% if not config.installation.ssh.password_authentication %}KbdInteractiveAuthentication no
+{% endif %}EOF
+install -d -m 0755 "$SSH_CONFIG_DIRECTORY"
+ssh_backup_directory=$(mktemp -d)
+had_ssh_config=false
+if [ -e "$SSH_CONFIG_FILE" ]; then
+	cp -a "$SSH_CONFIG_FILE" "$ssh_backup_directory/10-citadelle.conf"
+	had_ssh_config=true
+fi
+install -m 0644 "$ssh_config_candidate" "$SSH_CONFIG_FILE"
+rm -f "$ssh_config_candidate"
+
+if ! sshd -t || ! systemctl reload ssh; then
+	if [ "$had_ssh_config" = true ]; then
+		cp -a "$ssh_backup_directory/10-citadelle.conf" "$SSH_CONFIG_FILE"
+	else
+		rm -f "$SSH_CONFIG_FILE"
+	fi
+	sshd -t && systemctl reload ssh || true
+	rm -f "$ssh_backup_directory/10-citadelle.conf"
+	rmdir "$ssh_backup_directory"
+	fail "SSH configuration failed; the previous configuration was restored"
+fi
+rm -f "$ssh_backup_directory/10-citadelle.conf"
+rmdir "$ssh_backup_directory"
+{% endif %}
+
+{% if config.network.ddns.enabled %}
+if ! id "$DDNS_USER" >/dev/null 2>&1; then
+	adduser --system --group --no-create-home "$DDNS_USER"
+fi
+apt-get update
+apt-get install -y curl
+install -d -m 0700 /etc/citadelle
+install -m 0600 "$BUNDLE_DIR/host/ddns.env" /etc/citadelle/ddns.env
+install -m 0755 "$BUNDLE_DIR/host/citadelle-ddns-update" \
+	/usr/local/sbin/citadelle-ddns-update
+install -m 0644 "$BUNDLE_DIR/host/citadelle-ddns.service" \
+	/etc/systemd/system/citadelle-ddns.service
+install -m 0644 "$BUNDLE_DIR/host/citadelle-ddns.timer" \
+	/etc/systemd/system/citadelle-ddns.timer
+systemctl daemon-reload
+systemctl start citadelle-ddns.service
+systemctl enable citadelle-ddns.timer
+systemctl restart citadelle-ddns.timer
+{% else %}
+systemctl disable --now citadelle-ddns.timer 2>/dev/null || true
+{% endif %}
+
+if id "$SERVICE_USER" >/dev/null 2>&1; then
+	actual_uid=$(id -u "$SERVICE_USER")
+	if [ -n "$SERVICE_UID" ]; then
+		[ "$actual_uid" = "$SERVICE_UID" ] \
+			|| fail "$SERVICE_USER exists with UID $actual_uid instead of $SERVICE_UID"
+	fi
+else
+	[ "$DEPLOYMENT" = new ] \
+		|| fail "$SERVICE_USER is missing although adoption mode is requested"
+	if [ -n "$SERVICE_UID" ]; then
+		adduser --disabled-password --gecos "" --uid "$SERVICE_UID" "$SERVICE_USER"
+	else
+		adduser --disabled-password --gecos "" "$SERVICE_USER"
+	fi
+fi
+SERVICE_UID=$(id -u "$SERVICE_USER")
+SERVICE_HOME=$(getent passwd "$SERVICE_USER" | cut -d: -f6)
+[ -n "$SERVICE_HOME" ] || fail "home directory of $SERVICE_USER not found"
+
+loginctl enable-linger "$SERVICE_USER"
+
+if ! command -v docker >/dev/null 2>&1; then
+	[ "$DEPLOYMENT" = new ] || fail "Docker is missing in adoption mode"
+	apt-get update
+	apt-get install -y ca-certificates curl gpg uidmap dbus-user-session systemd-container
+	install -m 0755 -d /etc/apt/keyrings
+	curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
+	chmod a+r /etc/apt/keyrings/docker.asc
+	fingerprint=$(gpg --show-keys --with-colons /etc/apt/keyrings/docker.asc \
+		| awk -F: '$1 == "fpr" { print $10; exit }')
+	[ "$fingerprint" = "9DC858229FC7DD38854AE2D88D81803C0EBFCD88" ] \
+		|| fail "unexpected Docker key fingerprint"
+	cat > /etc/apt/sources.list.d/docker.sources <<EOF
+Types: deb
+URIs: https://download.docker.com/linux/debian
+Suites: $VERSION_CODENAME
+Components: stable
+Architectures: $(dpkg --print-architecture)
+Signed-By: /etc/apt/keyrings/docker.asc
+EOF
+	apt-get update
+	apt-get install -y $DOCKER_PACKAGES
+	systemctl disable --now docker.service docker.socket || true
+	[ ! -S /var/run/docker.sock ] || rm -f /var/run/docker.sock
+fi
+
+# The Docker engine is pinned by versions.yml: install exactly these versions
+# and hold them, so that only a new Citadelle release changes them.
+docker_packages_updated=false
+for docker_package in $DOCKER_PACKAGES; do
+	installed_version=$(dpkg-query -W -f='${Version}' "${docker_package%%=*}" 2>/dev/null || true)
+	[ "$installed_version" = "${docker_package#*=}" ] || docker_packages_updated=true
+done
+if [ "$docker_packages_updated" = true ]; then
+	apt-get update
+	apt-get install -y --allow-change-held-packages $DOCKER_PACKAGES
+	systemctl disable --now docker.service docker.socket || true
+	[ ! -S /var/run/docker.sock ] || rm -f /var/run/docker.sock
+fi
+apt-mark hold $DOCKER_PACKAGE_NAMES >/dev/null
+
+restart_rootless_docker() {
+	as_service_shell 'systemctl --user restart docker' || return 1
+	restart_attempt=0
+	while [ "$restart_attempt" -lt 30 ]; do
+		as_service_shell 'docker info >/dev/null 2>&1' && return 0
+		restart_attempt=$((restart_attempt + 1))
+		sleep 2
+	done
+	return 1
+}
+
+install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 0700 "$SERVICE_HOME/.config"
+if ! as_service_shell 'docker info >/dev/null 2>&1'; then
+	[ "$DEPLOYMENT" = new ] || fail "rootless Docker is not operational"
+	as_service_shell 'dockerd-rootless-setuptool.sh install'
+fi
+
+DOCKER_CONFIG_DIR="$SERVICE_HOME/.config/docker"
+DOCKER_DAEMON_FILE="$DOCKER_CONFIG_DIR/daemon.json"
+GENERATED_DAEMON_FILE="$BUNDLE_DIR/host/docker-daemon.json"
+
+dockerd --validate --config-file "$GENERATED_DAEMON_FILE" >/dev/null
+if ! cmp -s "$GENERATED_DAEMON_FILE" "$DOCKER_DAEMON_FILE"; then
+	backup_directory=$(mktemp -d)
+	had_daemon_file=false
+	if [ -e "$DOCKER_DAEMON_FILE" ]; then
+		cp -a "$DOCKER_DAEMON_FILE" "$backup_directory/daemon.json"
+		had_daemon_file=true
+	fi
+	install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 0700 "$DOCKER_CONFIG_DIR"
+	install -o "$SERVICE_USER" -g "$SERVICE_USER" -m 0600 \
+		"$GENERATED_DAEMON_FILE" "$DOCKER_DAEMON_FILE"
+
+	if ! restart_rootless_docker; then
+		if [ "$had_daemon_file" = true ]; then
+			cp -a "$backup_directory/daemon.json" "$DOCKER_DAEMON_FILE"
+		else
+			rm -f "$DOCKER_DAEMON_FILE"
+		fi
+		as_service_shell \
+			'systemctl --user restart docker' || true
+		rm -f "$backup_directory/daemon.json"
+		rmdir "$backup_directory"
+		fail "Docker did not restart; its previous daemon.json was restored"
+	fi
+	rm -f "$backup_directory/daemon.json"
+	rmdir "$backup_directory"
+elif [ "$docker_packages_updated" = true ]; then
+	restart_rootless_docker || fail "Docker did not restart after its update"
+fi
+
+{% if requires_privileged_ports %}
+printf '%s\n' 'net.ipv4.ip_unprivileged_port_start=0' \
+	> /etc/sysctl.d/99-citadelle-unprivileged-ports.conf
+sysctl --system >/dev/null
+{% endif %}
+
+disable_compose_project() {
+	project=$1
+	container=$2
+	if [ -f "$INSTALL_DIR/$project/compose.yml" ]; then
+		as_service_shell \
+			"cd '$INSTALL_DIR/$project' && docker compose down"
+	fi
+	as_service_shell \
+		"docker rm --force '$container' >/dev/null 2>&1 || true"
+}
+
+purge_managed_directory() {
+	base_directory=$1
+	target_directory=$2
+	description=$3
+	base_real=$(realpath -m -- "$base_directory")
+	target_real=$(realpath -m -- "$target_directory")
+	[ "$base_real" != / ] || fail "refusing to purge from the system root"
+	case "$target_real" in
+		"$base_real"/*) ;;
+		*) fail "purge path out of scope for $description: $target_real" ;;
+	esac
+	rm -rf -- "$target_real"
+}
+
+{% if services.mcp.enabled and not secret.mcp.nextcloud_app_password %}
+existing_mcp_password=
+if [ -f "$INSTALL_DIR/nextcloud-mcp-server/nextcloud-mcp-server.env" ]; then
+	existing_mcp_password=$(sed -n 's/^NEXTCLOUD_PASSWORD=//p' \
+		"$INSTALL_DIR/nextcloud-mcp-server/nextcloud-mcp-server.env" | head -n 1)
+fi
+{% endif %}
+
+install -d -m 0700 "$INSTALL_DIR"
+cp -a "$BUNDLE_DIR/services/." "$INSTALL_DIR/"
+install -m 0600 "$BUNDLE_DIR/citadelle.yml" "$INSTALL_DIR/citadelle.yml"
+install -m 0600 "$BUNDLE_DIR/versions.yml" "$INSTALL_DIR/versions.yml"
+install -m 0600 "$BUNDLE_DIR/citadelle.secrets.yml" "$INSTALL_DIR/citadelle.secrets.yml"
+{% if services.mcp.enabled and not secret.mcp.nextcloud_app_password %}
+if [ -n "$existing_mcp_password" ]; then
+	sed -i "s|^NEXTCLOUD_PASSWORD=.*|NEXTCLOUD_PASSWORD=$existing_mcp_password|" \
+		"$INSTALL_DIR/nextcloud-mcp-server/nextcloud-mcp-server.env"
+	sed -i "s|^    nextcloud_app_password:.*|    nextcloud_app_password: $existing_mcp_password|" \
+		"$INSTALL_DIR/citadelle.secrets.yml"
+fi
+{% endif %}
+chown -R "$SERVICE_USER:$SERVICE_USER" "$INSTALL_DIR"
+harden_installed_services
+
+{% if config.backup.enabled %}
+apt-get update
+apt-get install -y restic
+
+RESTIC_REPOSITORY={{ config.backup.repository | shellquote }}
+BUNDLED_RESTIC_PASSWORD_FILE="$BUNDLE_DIR/host/restic-password"
+export RESTIC_REPOSITORY
+
+if ! RESTIC_PASSWORD_FILE="$BUNDLED_RESTIC_PASSWORD_FILE" \
+	restic snapshots >/dev/null 2>&1; then
+	[ "$DEPLOYMENT" = new ] \
+		|| fail "existing Restic repository is inaccessible with the provided secret"
+	RESTIC_PASSWORD_FILE="$BUNDLED_RESTIC_PASSWORD_FILE" restic init
+fi
+
+install -d -m 0700 /etc/citadelle
+install -m 0600 "$BUNDLED_RESTIC_PASSWORD_FILE" /etc/citadelle/restic-password
+install -m 0700 "$BUNDLE_DIR/host/citadelle-backup.sh" /usr/local/sbin/citadelle-backup
+install -m 0644 "$BUNDLE_DIR/host/citadelle-backup.service" /etc/systemd/system/citadelle-backup.service
+{% endif %}
+
+{% if config.installation.automatic_updates.enabled %}
+apt-get update
+apt-get install -y unattended-upgrades
+install -m 0644 "$BUNDLE_DIR/host/52citadelle-unattended-upgrades" \
+	/etc/apt/apt.conf.d/52citadelle-unattended-upgrades
+install -m 0700 "$BUNDLE_DIR/host/citadelle-update-system" \
+	/usr/local/sbin/citadelle-update-system
+{% endif %}
+
+{% if config.backup.enabled or config.installation.automatic_updates.enabled %}
+install -m 0644 "$BUNDLE_DIR/host/citadelle-maintenance.service" \
+	/etc/systemd/system/citadelle-maintenance.service
+install -m 0644 "$BUNDLE_DIR/host/citadelle-maintenance.timer" \
+	/etc/systemd/system/citadelle-maintenance.timer
+systemctl daemon-reload
+systemctl enable citadelle-maintenance.timer
+systemctl restart citadelle-maintenance.timer
+{% endif %}
+
+install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 0750 \
+	{{ (data_directory ~ '/nextcloud') | shellquote }}
+{% if config.access.tls.mode == 'internal' %}
+install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 0755 \
+	{{ (data_directory ~ '/nextcloud/caddy-ca') | shellquote }}
+caddy_ca_bundle={{ (data_directory ~ '/nextcloud/caddy-ca/ca-certificates.crt') | shellquote }}
+if [ -f "$caddy_ca_bundle" ]; then
+	cat /etc/ssl/certs/ca-certificates.crt >"$caddy_ca_bundle"
+else
+	install -o "$SERVICE_USER" -g "$SERVICE_USER" -m 0644 \
+		/etc/ssl/certs/ca-certificates.crt "$caddy_ca_bundle"
+fi
+{% endif %}
+{% if services.vaultwarden.enabled %}
+install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 0750 \
+	{{ (data_directory ~ '/vaultwarden') | shellquote }}
+if ! command -v python3 >/dev/null 2>&1; then
+	apt-get update
+	apt-get install -y python3
+fi
+python3 "$BUNDLE_DIR/scripts/configure-vaultwarden.py" clean \
+	{{ (data_directory ~ '/vaultwarden/config.json') | shellquote }}
+{% endif %}
+{% if services.uptime_kuma.enabled %}
+install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 0750 \
+	{{ (data_directory ~ '/uptime-kuma') | shellquote }}
+{% endif %}
+{% if services.appapi.enabled %}
+install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 0750 \
+	{{ (data_directory ~ '/nextcloud/appapi-harp-certs') | shellquote }}
+{% endif %}
+
+if as_service_shell \
+	'docker network inspect proxy >/dev/null 2>&1'; then
+	network_subnet=$(as_service_shell \
+		"docker network inspect proxy --format '{% raw %}{{(index .IPAM.Config 0).Subnet}}{% endraw %}'")
+	[ "$network_subnet" = {{ config.installation.proxy_subnet | shellquote }} ] \
+		|| fail "proxy network uses $network_subnet instead of {{ config.installation.proxy_subnet }}"
+else
+	as_service_shell \
+		'docker network create --subnet {{ config.installation.proxy_subnet }} proxy'
+fi
+
+run_compose() {
+	service=$1
+	as_service_shell \
+		"cd '$INSTALL_DIR/$service' && docker compose up -d --pull missing"
+}
+
+run_compose_build() {
+	service=$1
+	as_service_shell \
+		"cd '$INSTALL_DIR/$service' && docker compose up -d --pull missing --build"
+}
+
+run_compose nextcloud
+{% if services.vaultwarden.enabled %}run_compose vaultwarden
+{% endif %}{% if services.uptime_kuma.enabled %}run_compose uptime-kuma
+{% endif %}run_compose_build caddy
+{% if config.access.tls.mode == 'internal' %}
+caddy_ca_target={{ (data_directory ~ '/nextcloud/caddy-ca/caddy-root.crt') | shellquote }}
+caddy_ca_temporary="${caddy_ca_target}.tmp"
+caddy_ca_error="${caddy_ca_target}.error"
+caddy_ca_attempt=0
+while ! as_service /usr/bin/docker cp \
+	caddy:/data/caddy/pki/authorities/local/root.crt \
+	"$caddy_ca_temporary" > /dev/null 2>"$caddy_ca_error"; do
+	rm -f "$caddy_ca_temporary"
+	caddy_ca_attempt=$((caddy_ca_attempt + 1))
+	if [ "$caddy_ca_attempt" -gt 60 ]; then
+		cat "$caddy_ca_error" >&2
+		fail "Caddy internal certificate authority is not available after 60 seconds"
+	fi
+	sleep 1
+done
+rm -f "$caddy_ca_error"
+install -o "$SERVICE_USER" -g "$SERVICE_USER" -m 0644 \
+	"$caddy_ca_temporary" "$caddy_ca_target"
+rm -f "$caddy_ca_temporary"
+caddy_ca_bundle_temporary="${caddy_ca_bundle}.tmp"
+cat /etc/ssl/certs/ca-certificates.crt "$caddy_ca_target" \
+	>"$caddy_ca_bundle_temporary"
+cat "$caddy_ca_bundle_temporary" >"$caddy_ca_bundle"
+rm -f "$caddy_ca_bundle_temporary"
+{% endif %}
+
+"$BUNDLE_DIR/scripts/configure-nextcloud.sh" configure
+{% if services.mcp.enabled %}run_compose nextcloud-mcp-server
+{% endif %}
+"$BUNDLE_DIR/scripts/verify.sh" pre-purge
+
+"$BUNDLE_DIR/scripts/configure-nextcloud.sh" remove
+{% if not services.appapi.enabled %}as_service_shell \
+	'docker rm --force appapi-harp >/dev/null 2>&1 || true'
+{% if services.appapi.purge %}purge_managed_directory {{ data_directory | shellquote }} {{ (data_directory ~ '/nextcloud/appapi-harp-certs') | shellquote }} "the AppAPI/HaRP certificates"
+{% endif %}{% endif %}
+{% if not services.vaultwarden.enabled %}disable_compose_project vaultwarden vaultwarden
+{% if services.vaultwarden.purge %}purge_managed_directory {{ data_directory | shellquote }} {{ (data_directory ~ '/vaultwarden') | shellquote }} "the Vaultwarden data"
+purge_managed_directory "$INSTALL_DIR" "$INSTALL_DIR/vaultwarden" "the Vaultwarden configuration"
+{% endif %}{% endif %}
+{% if not services.uptime_kuma.enabled %}disable_compose_project uptime-kuma uptime-kuma
+{% if services.uptime_kuma.purge %}purge_managed_directory {{ data_directory | shellquote }} {{ (data_directory ~ '/uptime-kuma') | shellquote }} "the Uptime Kuma data"
+purge_managed_directory "$INSTALL_DIR" "$INSTALL_DIR/uptime-kuma" "the Uptime Kuma configuration"
+{% endif %}{% endif %}
+{% if not services.mcp.enabled %}disable_compose_project nextcloud-mcp-server nextcloud-mcp-server
+{% if services.mcp.purge %}purge_managed_directory "$INSTALL_DIR" "$INSTALL_DIR/nextcloud-mcp-server" "the MCP configuration"
+{% endif %}{% endif %}
+
+"$BUNDLE_DIR/scripts/verify.sh" final
+install -m 0600 /dev/null "$INSTALLATION_COMPLETE_FILE"
+trap - 0 HUP INT TERM
+if ! as_service /usr/bin/docker image prune --all --force; then
+	printf '%s\n' \
+		"Warning: cleanup of unused Docker images failed." >&2
+fi
+printf '%s\n' \
+	"The bundle $BUNDLE_DIR still contains secrets." \
+	"Keep it in a protected location or delete it manually."

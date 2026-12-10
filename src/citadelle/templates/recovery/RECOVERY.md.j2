@@ -1,0 +1,172 @@
+# Restoring {{ config.instance.name }}
+
+This guide matches the configuration that generated this bundle. A
+restore replaces production data: perform it from a local console or the
+provider's console, never relying only on the WireGuard connection, which
+could be interrupted.
+
+## Parameters of this instance
+
+```sh
+export RESTIC_REPOSITORY={{ config.backup.repository | shellquote }}
+export RESTIC_PASSWORD_FILE=/etc/citadelle/restic-password
+INSTANCE_TAG={{ ('instance-' ~ config.instance.name) | shellquote }}
+INSTALL_DIR={{ install_directory | shellquote }}
+DATA_DIR={{ data_directory | shellquote }}
+SERVICE_USER={{ config.installation.service_user | shellquote }}
+```
+
+Run all of the following commands in the same root shell. The restore
+directory must be outside the Restic repository and have enough space for
+the full snapshot.
+
+## 1. Prepare and check
+
+Suspend automatic maintenance:
+
+```sh
+systemctl stop citadelle-maintenance.timer
+```
+
+If the current installation still works, first create a last restore point
+with `/usr/local/sbin/citadelle-backup`. Only then, take the exclusive lock
+for the whole restore:
+
+```sh
+exec 9>/run/lock/citadelle-operation.lock
+flock -w 600 9
+```
+
+List only the snapshots of this instance, explicitly choose an
+identifier, then check the repository:
+
+```sh
+restic snapshots --tag "citadelle,$INSTANCE_TAG"
+restic check
+SNAPSHOT=SNAPSHOT_ID_TO_REPLACE
+restic ls "$SNAPSHOT"
+```
+
+For a longer, complete verification, also use
+`restic check --read-data`.
+
+## 2. Restore to a temporary area
+
+Never restore directly to `/`. Choose an empty path outside the
+Restic repository:
+
+```sh
+RESTORE_ROOT=/path/with/enough/space/citadelle-restore-$SNAPSHOT
+test ! -e "$RESTORE_ROOT"
+install -d -m 0700 "$RESTORE_ROOT"
+restic restore "$SNAPSHOT" --target "$RESTORE_ROOT"
+```
+
+At a minimum, check the essential items before stopping production:
+
+```sh
+test -d "$RESTORE_ROOT$DATA_DIR/nextcloud/app"
+test -d "$RESTORE_ROOT$DATA_DIR/nextcloud/db"
+test -d "$RESTORE_ROOT$INSTALL_DIR/nextcloud"
+test -f "$RESTORE_ROOT$INSTALL_DIR/citadelle.yml"
+test -f "$RESTORE_ROOT$INSTALL_DIR/citadelle.secrets.yml"
+```
+
+Also examine the `_data` directories of the restored Docker volumes. They
+contain in particular the Caddy data and, when it existed, Lucarne.
+
+## 3. Replace the managed data
+
+Install `rsync` if needed. Stop Caddy, MCP, Lucarne, Uptime Kuma,
+Vaultwarden, then Nextcloud. Missing projects are simply skipped:
+
+```sh
+SERVICE_UID=$(id -u "$SERVICE_USER")
+SERVICE_HOME=$(getent passwd "$SERVICE_USER" | cut -d: -f6)
+as_service() {
+	runuser --user "$SERVICE_USER" -- env \
+		HOME="$SERVICE_HOME" USER="$SERVICE_USER" LOGNAME="$SERVICE_USER" \
+		XDG_RUNTIME_DIR="/run/user/$SERVICE_UID" \
+		DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$SERVICE_UID/bus" \
+		DOCKER_HOST="unix:///run/user/$SERVICE_UID/docker.sock" \
+		PATH=/usr/local/bin:/usr/bin:/bin "$@"
+}
+as_service_shell() {
+	as_service /bin/sh -lc "$1"
+}
+stop_project() {
+	project=$1
+	[ ! -f "$INSTALL_DIR/$project/compose.yml" ] || \
+		as_service_shell \
+		"cd '$INSTALL_DIR/$project' && docker compose stop --timeout 60"
+}
+stop_project caddy
+stop_project nextcloud-mcp-server
+as_service /usr/bin/docker stop --timeout 60 nc_app_lucarne \
+	>/dev/null 2>&1 || true
+stop_project uptime-kuma
+stop_project vaultwarden
+stop_project nextcloud
+```
+
+After a final check of the chosen snapshot, replace only the managed
+trees. `--delete` removes from the target path the files missing from the
+snapshot:
+
+```sh
+restore_tree() {
+	source_directory=$1
+	target_directory=$2
+	[ -d "$source_directory" ] || return 0
+	install -d -m 0700 "$target_directory"
+	rsync -aHAX --numeric-ids --delete \
+		"$source_directory/" "$target_directory/"
+}
+
+restore_tree "$RESTORE_ROOT$DATA_DIR/nextcloud" "$DATA_DIR/nextcloud"
+restore_tree "$RESTORE_ROOT$DATA_DIR/vaultwarden" "$DATA_DIR/vaultwarden"
+restore_tree "$RESTORE_ROOT$DATA_DIR/uptime-kuma" "$DATA_DIR/uptime-kuma"
+restore_tree "$RESTORE_ROOT$INSTALL_DIR" "$INSTALL_DIR"
+restore_tree "$RESTORE_ROOT/etc/citadelle" /etc/citadelle
+
+find "$RESTORE_ROOT" -type d -path '*/.local/share/docker/volumes/*/_data' \
+	-print | while IFS= read -r source_directory; do
+	target_directory=${source_directory#"$RESTORE_ROOT"}
+	restore_tree "$source_directory" "$target_directory"
+done
+```
+
+Do not replace `/etc/wireguard` during a VPN session. First compare
+`$RESTORE_ROOT/etc/wireguard` with the active configuration. Restore and
+reload it separately from the console, if needed.
+
+## 4. Restart and verify
+
+Reread the restored file `$INSTALL_DIR/citadelle.yml`. Start Nextcloud,
+Caddy and only the optional services marked `enabled: true` in it.
+Caddy must be rebuilt from its restored Dockerfile:
+
+```sh
+as_service_shell \
+	"cd '$INSTALL_DIR/nextcloud' && docker compose up -d --pull missing"
+as_service_shell \
+	"cd '$INSTALL_DIR/caddy' && docker compose up -d --pull missing --build"
+```
+
+After starting the expected optional services, notify the Nextcloud
+clients that the data comes from a restore:
+
+```sh
+as_service /usr/bin/docker exec --user www-data \
+	nextcloud php /var/www/html/occ maintenance:data-fingerprint
+```
+
+Run `scripts/verify.sh final` from the bundle matching the snapshot.
+Re-enable `citadelle-maintenance.timer` only after a successful verification:
+
+```sh
+systemctl start citadelle-maintenance.timer
+```
+
+Keep the temporary area until functional validation, then delete its
+exact path manually.

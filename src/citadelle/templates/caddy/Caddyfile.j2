@@ -1,0 +1,32 @@
+{% if config.access.tls.mode == 'dns' %}
+{
+	acme_dns {{ config.access.tls.dns_provider }} {env.DNS_API_TOKEN}
+}
+
+{% endif %}
+{% for site in web_services %}
+{{ site.address }} {
+{% if site.name == 'nextcloud' and services.appapi.enabled %}
+	handle /exapps/* {
+		reverse_proxy appapi-harp:8780 {
+			transport http {
+				read_timeout 1800s
+			}
+		}
+	}
+
+	handle {
+		reverse_proxy {{ site.upstream }}
+	}
+{% else %}
+	reverse_proxy {{ site.upstream }}
+{% endif %}
+{% if config.access.tls.mode == 'internal' %}
+	tls internal
+{% endif %}
+{% if site.https %}
+	header Strict-Transport-Security "max-age=15552000; includeSubDomains"
+{% endif %}
+}
+
+{% endfor %}

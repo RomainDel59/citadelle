@@ -1,0 +1,33 @@
+services:
+  caddy:
+    build: .
+    container_name: caddy
+    restart: unless-stopped
+    networks:
+{% if caddy_aliases %}
+      proxy:
+        aliases:
+{% for alias in caddy_aliases %}
+          - {{ alias }}
+{% endfor %}
+{% else %}
+      - proxy
+{% endif %}
+    ports:
+{% for port in caddy_ports %}
+      - "{{ port }}:{{ port }}"
+{% endfor %}
+    env_file:
+      - caddy.env
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+
+networks:
+  proxy:
+    external: true
+
+volumes:
+  caddy_data:
+  caddy_config:

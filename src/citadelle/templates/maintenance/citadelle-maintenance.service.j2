@@ -1,0 +1,13 @@
+[Unit]
+Description=Citadelle daily maintenance
+Wants=network-online.target
+After=network-online.target
+{% if config.backup.enabled %}Requires=citadelle-backup.service
+After=citadelle-backup.service
+{% endif %}
+
+[Service]
+Type=oneshot
+{% if config.installation.automatic_updates.enabled %}ExecStart=/usr/local/sbin/citadelle-update-system
+{% else %}ExecStart=/usr/bin/true
+{% endif %}

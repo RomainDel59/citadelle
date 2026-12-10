@@ -1,0 +1,88 @@
+# After installing {{ config.instance.name }}
+
+This document lists the actions that require a decision or a secret from the
+user and therefore cannot be performed automatically.
+
+{% if services.vaultwarden.enabled %}## Vaultwarden
+
+The master password of a Vaultwarden vault is never requested or stored by
+Citadelle.
+
+{% if services.vaultwarden.signups_allowed %}Signups are currently open. From a device connected to the
+WireGuard VPN:
+
+1. Open {{ services.vaultwarden.endpoint }}.
+2. Create the first account with its address and master password.
+3. Check that logging in to the vault works.
+4. Set `services.vaultwarden.signups_allowed` to `false` in
+   `citadelle.yml`.
+5. Validate, regenerate, then rerun the installation from the VPN.
+
+Do not leave signups open once the expected accounts have been
+created.
+{% else %}Signups are closed. The first account must therefore already exist, for
+example because this instance has been adopted or restored.
+{% endif %}
+The admin page is available at
+`{{ services.vaultwarden.endpoint.rstrip('/') }}/admin`. The token to enter there
+{% if secret.vaultwarden.admin_access_token %}is
+`secrets.vaultwarden.admin_access_token`.{% else %}is not kept in this
+adoption bundle: retrieve it from the password manager that
+holds it.{% endif %} The container only receives its Argon2 hash
+`admin_token_hash`.
+{% endif %}
+{% if services.uptime_kuma.enabled %}
+## Uptime Kuma
+
+{% if config.instance.deployment == 'new' %}Uptime Kuma requires its first
+administrator account to be created interactively. From a device connected
+to the WireGuard VPN:
+
+1. Open {{ services.uptime_kuma.endpoint }}.
+2. Create the administrator account in the initial setup screen.
+3. Store its password in a password manager.
+4. Log out, then check that logging back in works.
+
+Citadelle does not store this password: Uptime Kuma provides no official,
+stable interface to initialize this account automatically.
+{% else %}This instance has been adopted. Open
+{{ services.uptime_kuma.endpoint }} from the WireGuard VPN and check that
+logging in with the existing administrator account works. Citadelle does not
+change its credentials.
+{% endif %}
+{% if config.instance.deployment == 'new' %}Once logged in, create an
+HTTP monitor named `Nextcloud` with the following internal URL:
+
+```text
+http://nextcloud:80/status.php
+```
+
+This probe checks Nextcloud directly on the Docker network. It does not test
+Caddy, DNS or the TLS certificate.
+{% else %}Check that an HTTP monitor named `Nextcloud` exists with the internal
+URL `http://nextcloud:80/status.php`. Create it only if it is missing,
+to avoid a duplicate. This probe checks Nextcloud directly,
+but not Caddy, DNS or the TLS certificate.
+{% endif %}
+{% endif %}
+{% if services.mcp.enabled %}
+## Nextcloud MCP client
+
+The MCP server is available, from a device connected to the WireGuard VPN,
+at the following address:
+
+```text
+{{ services.mcp.endpoint.rstrip('/') }}/mcp
+```
+
+To add it to Claude Code in the user configuration:
+
+```bash
+claude mcp add --transport http nextcloud {{ services.mcp.endpoint.rstrip('/') }}/mcp --scope user
+claude mcp list
+```
+
+The Nextcloud app password used between the MCP server and
+Nextcloud is already managed by Citadelle. It must not be given to the MCP
+client or entered in Claude Code.
+{% endif %}

@@ -1,0 +1,12 @@
+[Interface]
+# This key must be generated and kept only on {{ peer.id }}.
+# Do not copy it into citadelle.yml or citadelle.secrets.yml.
+PrivateKey = <CLIENT_PRIVATE_KEY>
+Address = {{ peer.address }}
+DNS = {{ config.network.wireguard.client_dns }}
+
+[Peer]
+PublicKey = {{ wireguard_server_public_key }}
+Endpoint = {{ config.network.wireguard.public_endpoint }}
+AllowedIPs = {{ wireguard_server_allowed_ip }}
+PersistentKeepalive = 25

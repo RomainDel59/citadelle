@@ -1,0 +1,13 @@
+services:
+  uptime-kuma:
+    image: {{ versions.images.uptime_kuma }}
+    container_name: uptime-kuma
+    restart: unless-stopped
+    networks:
+      - proxy
+    volumes:
+      - {{ data_directory }}/uptime-kuma:/app/data
+
+networks:
+  proxy:
+    external: true
