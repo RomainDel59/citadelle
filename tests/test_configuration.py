@@ -48,6 +48,18 @@ class ConfigurationTests(unittest.TestCase):
         with self.assertRaisesRegex(CitadelleError, "TLS is disabled"):
             validate_config(config)
 
+    def test_paths_with_shell_special_characters_are_rejected(self) -> None:
+        for key, value in (
+            ("directory", "/opt/l'installation"),
+            ("data_directory", "/srv/my data"),
+            ("required_mounts", ["/srv/$data"]),
+        ):
+            with self.subTest(key=key):
+                config = example()
+                config["installation"][key] = value
+                with self.assertRaisesRegex(CitadelleError, "may only contain"):
+                    validate_config(config)
+
     def test_enabled_service_requires_an_endpoint(self) -> None:
         config = example()
         config["services"]["nextcloud"]["endpoint"] = None

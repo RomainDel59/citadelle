@@ -17,6 +17,9 @@ from .errors import CitadelleError
 from .tls import dns_provider_definition
 
 SCHEMA_PATH = Path(__file__).with_name("schema") / "citadelle.schema.json"
+# The installer passes these paths to shell commands: they are limited to characters
+# that never need quoting.
+SAFE_PATH_PATTERN = re.compile(r"/[A-Za-z0-9._/-]*")
 
 
 def load_schema() -> dict[str, Any]:
@@ -98,6 +101,20 @@ def _validate_services(config: dict[str, Any]) -> None:
 
 
 def _validate_paths(config: dict[str, Any]) -> None:
+    installation = config["installation"]
+    paths = [
+        ("installation.directory", installation["directory"]),
+        ("installation.data_directory", installation["data_directory"]),
+    ] + [
+        (f"installation.required_mounts[{index}]", mount)
+        for index, mount in enumerate(installation["required_mounts"])
+    ]
+    for label, path in paths:
+        if not SAFE_PATH_PATTERN.fullmatch(path):
+            raise CitadelleError(
+                f"{label} may only contain letters, digits, '/', '.', '_' and '-': {path}"
+            )
+
     install_directory = PurePosixPath(
         posixpath.normpath(config["installation"]["directory"])
     )

@@ -33,6 +33,10 @@ The list can remain empty when a VPS or a simple installation keeps the data
 on the main file system. Citadelle never automatically partitions or formats a
 disk.
 
+`installation.directory`, `installation.data_directory` and the mount points
+are absolute paths made of letters, digits, `/`, `.`, `_` and `-` only, since
+the installer uses them in shell commands.
+
 Restic backups are part of the mandatory base. The repository can be created
 by the first installation, but any rerun on an instance that already contains
 Nextcloud requires this repository to be accessible with the configured
