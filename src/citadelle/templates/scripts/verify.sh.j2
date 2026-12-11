@@ -4,7 +4,7 @@ set -eu
 INSTALL_DIR={{ install_directory | shellquote }}
 SERVICE_USER={{ config.installation.service_user | shellquote }}
 WIREGUARD_INTERFACE={{ config.network.wireguard.interface | shellquote }}
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 BUNDLE_DIR=$(dirname -- "$SCRIPT_DIR")
 {% if services.vaultwarden.enabled %}VAULTWARDEN_ADMIN_TOKEN_HASH={{ secret.vaultwarden.admin_token_hash | shellquote }}
 {% endif %}
