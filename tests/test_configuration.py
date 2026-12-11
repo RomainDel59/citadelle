@@ -417,6 +417,76 @@ class ConfigurationTests(unittest.TestCase):
         self.assertIn(f"ADMIN_TOKEN='{token_hash}'", env_file)
         self.assertNotIn(access_token, env_file)
 
+    def test_env_file_values_are_literal_for_docker_compose(self) -> None:
+        config = example()
+        config["access"]["tls"] = {"mode": "dns", "dns_provider": "infomaniak"}
+        config["services"]["mcp"]["enabled"] = True
+        config["services"]["mcp"]["endpoint"] = "http://10.8.0.1:8083"
+        config["services"]["appapi"]["enabled"] = True
+        config["installation"]["service_uid"] = 1001
+        for service in config["services"].values():
+            if service.get("endpoint"):
+                service["endpoint"] = service["endpoint"].replace("http://", "https://")
+        config = validate_config(config)
+        secrets = empty_secrets(config)
+        generate_internal_secrets(secrets, config)
+        tricky = "pa$word ${HOME} it's # not a comment"
+        root = secrets["secrets"]
+        root["dns"]["api_token"] = tricky
+        root["nextcloud"]["admin_password"] = tricky
+        root["nextcloud"]["database_password"] = tricky
+        root["mcp"]["nextcloud_app_password"] = tricky
+        quoted = "'pa$word ${HOME} it\\'s # not a comment'"
+
+        with tempfile.TemporaryDirectory() as temporary:
+            destination = Path(temporary) / "bundle"
+            generate_bundle(config, secrets, destination)
+            services = destination / "services"
+            env_files = {
+                name: (services / name).read_text()
+                for name in (
+                    "caddy/caddy.env",
+                    "nextcloud/nextcloud.env",
+                    "nextcloud/nextcloud-db.env",
+                    "nextcloud/appapi-harp.env",
+                    "nextcloud-mcp-server/nextcloud-mcp-server.env",
+                )
+            }
+
+        self.assertIn(f"DNS_API_TOKEN={quoted}\n", env_files["caddy/caddy.env"])
+        self.assertIn(
+            f"NEXTCLOUD_ADMIN_PASSWORD={quoted}\n", env_files["nextcloud/nextcloud.env"]
+        )
+        self.assertIn(f"MYSQL_PASSWORD={quoted}\n", env_files["nextcloud/nextcloud-db.env"])
+        self.assertIn(
+            f"NEXTCLOUD_PASSWORD={quoted}\n",
+            env_files["nextcloud-mcp-server/nextcloud-mcp-server.env"],
+        )
+        for name, content in env_files.items():
+            for line in filter(None, content.splitlines()):
+                key, _, value = line.partition("=")
+                if key not in {"MYSQL_HOST", "MYSQL_DATABASE", "MYSQL_USER", "OVERWRITEPROTOCOL"}:
+                    self.assertTrue(
+                        value.startswith("'") and value.endswith("'"), f"{name}: {line}"
+                    )
+
+    def test_missing_mcp_password_stays_empty_in_env_file(self) -> None:
+        config = example()
+        config["services"]["mcp"]["enabled"] = True
+        config["services"]["mcp"]["endpoint"] = "http://10.8.0.1:8083"
+        config = validate_config(config)
+        secrets = empty_secrets(config)
+        generate_internal_secrets(secrets, config)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            destination = Path(temporary) / "bundle"
+            generate_bundle(config, secrets, destination)
+            env_file = (
+                destination / "services/nextcloud-mcp-server/nextcloud-mcp-server.env"
+            ).read_text()
+
+        self.assertIn("NEXTCLOUD_PASSWORD=\n", env_file)
+
     def test_vaultwarden_overrides_are_removed_and_verified(self) -> None:
         config = validate_config(example())
         secrets = empty_secrets(config)
