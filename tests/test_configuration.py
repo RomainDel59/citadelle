@@ -48,6 +48,26 @@ class ConfigurationTests(unittest.TestCase):
         with self.assertRaisesRegex(CitadelleError, "TLS is disabled"):
             validate_config(config)
 
+    def test_enabled_service_requires_an_endpoint(self) -> None:
+        config = example()
+        config["services"]["nextcloud"]["endpoint"] = None
+        with self.assertRaisesRegex(CitadelleError, "nextcloud.endpoint is required"):
+            validate_config(config)
+
+    def test_disabled_service_may_omit_its_endpoint(self) -> None:
+        config = example()
+        config["services"]["mcp"]["enabled"] = False
+        config["services"]["mcp"]["endpoint"] = None
+        validate_config(config)
+
+    def test_endpoint_with_invalid_port_is_rejected(self) -> None:
+        for port in ("abc", "70000", "0"):
+            with self.subTest(port=port):
+                config = example()
+                config["services"]["nextcloud"]["endpoint"] = f"http://10.8.0.1:{port}"
+                with self.assertRaisesRegex(CitadelleError, "invalid port"):
+                    validate_config(config)
+
     def test_tls_mode_requiring_public_web_ports_is_rejected(self) -> None:
         config = example()
         config["access"]["tls"] = {"mode": "automatic"}

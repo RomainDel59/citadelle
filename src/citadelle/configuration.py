@@ -262,13 +262,26 @@ def _validate_endpoints(config: dict[str, Any]) -> None:
     for service_name, service in config["services"].items():
         if not isinstance(service, dict) or not service.get("enabled"):
             continue
-        endpoint = service.get("endpoint")
-        if not endpoint:
+        if "endpoint" not in service:
             continue
+        endpoint = service["endpoint"]
+        if not endpoint:
+            raise CitadelleError(
+                f"services.{service_name}.endpoint is required when the service is enabled."
+            )
         parsed = urlparse(endpoint)
         if parsed.scheme not in {"http", "https"} or not parsed.hostname:
             raise CitadelleError(
                 f"services.{service_name}.endpoint must be a full HTTP(S) URL."
+            )
+        try:
+            port = parsed.port
+        except ValueError:
+            port = 0
+        if port == 0:
+            raise CitadelleError(
+                f"services.{service_name}.endpoint has an invalid port: "
+                "it must be a number between 1 and 65535."
             )
         if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
             raise CitadelleError(
