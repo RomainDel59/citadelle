@@ -809,6 +809,15 @@ class ConfigurationTests(unittest.TestCase):
         self.assertIn("--tag citadelle", installer)
         self.assertIn(backup, installer)
         self.assertIn("restart_stopped_projects", installer)
+        # A service is recorded before being stopped, so that a partial stop is restarted.
+        self.assertLess(
+            installer.index('stopped_projects="$project $stopped_projects"'),
+            installer.index("&& docker compose stop\""),
+        )
+        self.assertLess(
+            installer.index('stopped_containers="$container $stopped_containers"'),
+            installer.index('as_service /usr/bin/docker stop "$container"'),
+        )
         recovery_trap = "trap 'recover_after_installation_failure $?' 0"
         clear_trap = "trap - 0 HUP INT TERM"
         self.assertIn(recovery_trap, installer)

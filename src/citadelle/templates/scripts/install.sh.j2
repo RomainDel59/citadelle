@@ -183,12 +183,13 @@ if [ "$existing_instance" = true ]; then
 		[ -f "$INSTALL_DIR/$project/compose.yml" ] || return 0
 		if as_service_shell \
 			"cd '$INSTALL_DIR/$project' && docker compose ps --status running --quiet | grep -q ."; then
+			# Recorded first, so that a partial stop is restarted as well.
+			stopped_projects="$project $stopped_projects"
 			if ! as_service_shell \
 				"cd '$INSTALL_DIR/$project' && docker compose stop"; then
 				restart_stopped_projects
 				fail "could not stop $project before the backup"
 			fi
-			stopped_projects="$project $stopped_projects"
 		fi
 	}
 	stop_container_for_backup() {
@@ -196,11 +197,11 @@ if [ "$existing_instance" = true ]; then
 		if as_service /usr/bin/docker inspect \
 			--format '{% raw %}{{.State.Running}}{% endraw %}' "$container" 2>/dev/null \
 			| grep -Fxq true; then
+			stopped_containers="$container $stopped_containers"
 			if ! as_service /usr/bin/docker stop "$container"; then
 				restart_stopped_projects
 				fail "could not stop $container before the backup"
 			fi
-			stopped_containers="$container $stopped_containers"
 		fi
 	}
 
