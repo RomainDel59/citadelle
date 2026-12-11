@@ -48,6 +48,12 @@ class ConfigurationTests(unittest.TestCase):
         with self.assertRaisesRegex(CitadelleError, "TLS is disabled"):
             validate_config(config)
 
+    def test_tls_mode_requiring_public_web_ports_is_rejected(self) -> None:
+        config = example()
+        config["access"]["tls"] = {"mode": "automatic"}
+        with self.assertRaisesRegex(CitadelleError, "automatic"):
+            validate_config(config)
+
     def test_infomaniak_caddy_module_is_pinned(self) -> None:
         config = example()
         config["access"]["tls"] = {"mode": "dns", "dns_provider": "infomaniak"}

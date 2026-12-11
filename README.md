@@ -14,8 +14,7 @@ connected to any IMAP- and SMTP-compatible provider.
 - Debian 13 support only;
 - rootless Docker under a dedicated account;
 - access by IP, local name or domain;
-- HTTP for a test environment, automatic, internal or DNS-based HTTPS for
-  production;
+- HTTP for a test environment, internal or DNS-based HTTPS for production;
 - secrets kept separate from the configuration and never versioned;
 - generated, reproducible installation files;
 - mandatory Restic backup, followed by Debian security updates at 02:00 by

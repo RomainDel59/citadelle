@@ -271,12 +271,15 @@ with different ports.
 TLS modes:
 
 - `off`: HTTP, suitable for a local test or a trusted network;
-- `automatic`: Caddy's automatic HTTPS;
 - `internal`: local Caddy authority, whose root certificate must be
   distributed to clients. The installer also imports it into Nextcloud's own
   certificate store, which Nextcloud uses for its outgoing requests such as
   AppAPI heartbeats;
 - `dns`: DNS validation, initially supported with Infomaniak.
+
+A certificate from a public authority is always obtained through DNS
+validation: since the firewall only accepts WireGuard from the Internet, the
+authority cannot reach the server to validate it over HTTP.
 
 ## Mail
 

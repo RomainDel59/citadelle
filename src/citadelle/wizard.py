@@ -142,7 +142,7 @@ def configure(config_path: Path, secrets_path: Path, force: bool = False) -> lis
         )
 
     scope = "vpn"
-    tls_mode = _choice("TLS mode", ["off", "automatic", "internal", "dns"], "off")
+    tls_mode = _choice("TLS mode", ["off", "internal", "dns"], "off")
     tls: dict[str, Any] = {"mode": tls_mode}
     if tls_mode == "dns":
         tls["dns_provider"] = "infomaniak"
