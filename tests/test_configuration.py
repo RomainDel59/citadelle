@@ -428,7 +428,7 @@ class ConfigurationTests(unittest.TestCase):
         self.assertIn("SIGNUPS_ALLOWED", verifier)
         self.assertIn("VAULTWARDEN_ADMIN_TOKEN_HASH", verifier)
 
-    def test_new_uptime_kuma_instance_documents_admin_creation(self) -> None:
+    def test_uptime_kuma_documents_admin_creation(self) -> None:
         config = example()
         config["services"]["uptime_kuma"] = {
             "enabled": True,
@@ -447,33 +447,11 @@ class ConfigurationTests(unittest.TestCase):
         self.assertIn("## Uptime Kuma", post_install)
         self.assertIn("http://10.8.0.1:8082", post_install)
         self.assertIn("Create the administrator account", post_install)
+        self.assertIn("the account is kept as it is", post_install)
         self.assertIn("HTTP monitor named `Nextcloud`", post_install)
+        self.assertIn("unless it already\nexists", post_install)
         self.assertIn("http://nextcloud:80/status.php", post_install)
         self.assertIn("It does not test", post_install)
-
-    def test_adopted_uptime_kuma_instance_preserves_existing_account(self) -> None:
-        config = example()
-        config["instance"]["deployment"] = "adopt"
-        config["services"]["uptime_kuma"] = {
-            "enabled": True,
-            "purge": False,
-            "endpoint": "http://10.8.0.1:8082",
-        }
-        config = validate_config(config)
-        secrets = empty_secrets(config)
-        secrets["secrets"]["wireguard"]["server_private_key"] = generate_private_key()
-        generate_internal_secrets(secrets, config)
-
-        with tempfile.TemporaryDirectory() as temporary:
-            destination = Path(temporary) / "bundle"
-            generate_bundle(config, secrets, destination)
-            post_install = (destination / "POST_INSTALL.md").read_text()
-
-        self.assertIn("## Uptime Kuma", post_install)
-        self.assertIn("This instance has been adopted", post_install)
-        self.assertIn("change its credentials", post_install)
-        self.assertIn("Create it only if it is missing", post_install)
-        self.assertIn("http://nextcloud:80/status.php", post_install)
 
     def test_enabled_mcp_documents_client_connection(self) -> None:
         config = example()
@@ -691,7 +669,6 @@ class ConfigurationTests(unittest.TestCase):
 
     def test_existing_instance_is_backed_up_before_changes(self) -> None:
         config = example()
-        config["instance"]["deployment"] = "adopt"
         config = validate_config(config)
         secrets = empty_secrets(config)
         secrets["secrets"]["wireguard"]["server_private_key"] = generate_private_key()
@@ -1078,9 +1055,8 @@ class ConfigurationTests(unittest.TestCase):
         self.assertLess(script.index("sshd -t"), script.index("systemctl reload ssh"))
         self.assertIn("the previous configuration was restored", script)
 
-    def test_adopt_validates_restic_secret_before_installing_it(self) -> None:
+    def test_restic_secret_is_validated_before_installing_it(self) -> None:
         config = example()
-        config["instance"]["deployment"] = "adopt"
         config["backup"]["enabled"] = True
         config = validate_config(config)
         secrets = empty_secrets(config)

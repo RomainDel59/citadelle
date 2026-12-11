@@ -328,7 +328,6 @@ def _build_manifest(
     return {
         "format": 1,
         "instance": config["instance"]["name"],
-        "deployment": config["instance"]["deployment"],
         "images": versions["images"],
         "docker_packages": versions["docker_packages"],
         "files": files,

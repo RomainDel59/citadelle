@@ -34,7 +34,7 @@ not replace a cryptographic signature to guarantee its origin.
 After this check, the installer enforces restrictive permissions on the bundle
 and only on the service files it copies. It therefore does not depend on Unix
 modes being preserved during transfer and does not modify unknown files found
-during an adoption. The source bundle is never deleted automatically.
+in the installation directories. The source bundle is never deleted automatically.
 
 The general configuration contains no secrets. The secrets file is created
 with restrictive permissions, excluded from Git and kept between two
@@ -46,13 +46,11 @@ versions. Published Nextcloud apps use their App Store channel and are updated
 on each installation; AppAPI handles the deployment of ExApps, including
 Lucarne.
 
-## New deployment and adoption
+## First installation and updates
 
-`instance.deployment: new` allows missing resources to be created.
-
-`instance.deployment: adopt` takes over the names, paths and secrets of an
-existing installation. The installer must refuse any ambiguous re-creation and
-only modify resources whose configuration differs.
+The first installation creates the missing resources. Once it has succeeded,
+the server is marked as an existing instance, and each later run updates it in
+place: the installer only modifies resources whose configuration differs.
 
 When an instance already exists, its containers are stopped cleanly and a
 Restic backup is created before any change. A failure restarts the previously

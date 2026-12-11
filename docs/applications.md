@@ -35,14 +35,14 @@ container. They are configured respectively by `admin_access_token` and
 
 ### First use of Uptime Kuma
 
-During a new installation, Uptime Kuma asks for the first administrator account
-to be created interactively. Its password is not stored by Citadelle, because
-Uptime Kuma does not provide an official, stable interface to initialize this
-account automatically. The generated `POST_INSTALL.md` gives the address to
-open from the VPN. In `adopt` mode, it only asks to check the existing account,
-and Citadelle does not change its credentials.
+During the first installation, Uptime Kuma asks for the first administrator
+account to be created interactively. Its password is not stored by Citadelle,
+because Uptime Kuma does not provide an official, stable interface to
+initialize this account automatically. The generated `POST_INSTALL.md` gives
+the address to open from the VPN. Later installations keep the account and
+never change its credentials.
 
-Citadelle then asks to create, or to check during an adoption, an HTTP monitor
+Citadelle then asks to create, unless it already exists, an HTTP monitor
 `Nextcloud` targeting `http://nextcloud:80/status.php`. This address is
 resolved on the shared Docker network and checks Nextcloud directly; it does
 not cover Caddy, DNS or the TLS certificate.
@@ -89,10 +89,9 @@ most of which are shipped with Nextcloud:
 - TOTP two-factor authentication;
 - administration tools, including system information and log reading.
 
-Other additional apps are kept during an adoption, but they are not all
-explicitly installed by a new Citadelle installation. An app missing from the
-configuration must therefore not be considered automatically managed by the
-installer.
+Other apps installed by hand are kept, but Citadelle does not install them.
+An app missing from the configuration must therefore not be considered
+automatically managed by the installer.
 
 ### Syncing bookmarks with Floccus
 
@@ -194,10 +193,6 @@ them to `disabled_applications` after assessing their use:
 - `sharebymail`;
 - `twofactor_totp`;
 - `user_status`.
-
-The legacy Citadelle theme is no longer part of the project. An old instance
-may still have it enabled until its adoption, but a new installation must
-neither install nor maintain it.
 
 ## Technical components
 

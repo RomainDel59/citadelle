@@ -6,7 +6,6 @@ INSTALL_DIR={{ install_directory | shellquote }}
 OPERATOR_USER={{ config.installation.operator_user | shellquote }}
 SERVICE_USER={{ config.installation.service_user | shellquote }}
 SERVICE_UID={{ config.installation.service_uid or '' }}
-DEPLOYMENT={{ config.instance.deployment | shellquote }}
 WIREGUARD_INTERFACE={{ config.network.wireguard.interface | shellquote }}
 RESTIC_INSTANCE_TAG={{ ('instance-' ~ config.instance.name) | shellquote }}
 INSTALLATION_COMPLETE_FILE=/etc/citadelle/installation-complete
@@ -113,12 +112,6 @@ findmnt --mountpoint {{ mountpoint | shellquote }} >/dev/null 2>&1 \
 existing_instance=false
 if [ -f "$INSTALLATION_COMPLETE_FILE" ]; then
 	existing_instance=true
-elif [ "$DEPLOYMENT" = adopt ] && [ -f "$INSTALL_DIR/nextcloud/compose.yml" ]; then
-	existing_instance=true
-fi
-
-if [ "$DEPLOYMENT" = adopt ] && [ "$existing_instance" != true ]; then
-	fail "no existing Nextcloud installation was found in adoption mode"
 fi
 {% if services.vaultwarden.purge or services.uptime_kuma.purge or services.mcp.purge or services.appapi.purge or services.lucarne.purge %}
 if [ "$existing_instance" != true ]; then
@@ -319,9 +312,6 @@ if ip link show "$WIREGUARD_INTERFACE" >/dev/null 2>&1; then
 				|| fail "current SSH session peer is missing from the generated WireGuard configuration"
 		fi
 	fi
-elif [ "$DEPLOYMENT" = adopt ]; then
-	rm -f "$wireguard_stripped"
-	fail "WireGuard interface $WIREGUARD_INTERFACE is missing in adoption mode"
 fi
 
 install -d -m 0700 "$WIREGUARD_CONFIG_DIRECTORY"
@@ -533,8 +523,6 @@ if id "$SERVICE_USER" >/dev/null 2>&1; then
 			|| fail "$SERVICE_USER exists with UID $actual_uid instead of $SERVICE_UID"
 	fi
 else
-	[ "$DEPLOYMENT" = new ] \
-		|| fail "$SERVICE_USER is missing although adoption mode is requested"
 	if [ -n "$SERVICE_UID" ]; then
 		adduser --disabled-password --gecos "" --uid "$SERVICE_UID" "$SERVICE_USER"
 	else
@@ -548,7 +536,6 @@ SERVICE_HOME=$(getent passwd "$SERVICE_USER" | cut -d: -f6)
 loginctl enable-linger "$SERVICE_USER"
 
 if ! command -v docker >/dev/null 2>&1; then
-	[ "$DEPLOYMENT" = new ] || fail "Docker is missing in adoption mode"
 	apt-get update
 	apt-get install -y ca-certificates curl gpg uidmap dbus-user-session systemd-container
 	install -m 0755 -d /etc/apt/keyrings
@@ -600,7 +587,6 @@ restart_rootless_docker() {
 
 install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 0700 "$SERVICE_HOME/.config"
 if ! as_service_shell 'docker info >/dev/null 2>&1'; then
-	[ "$DEPLOYMENT" = new ] || fail "rootless Docker is not operational"
 	as_service_shell 'dockerd-rootless-setuptool.sh install'
 fi
 
@@ -703,8 +689,6 @@ export RESTIC_REPOSITORY
 
 if ! RESTIC_PASSWORD_FILE="$BUNDLED_RESTIC_PASSWORD_FILE" \
 	restic snapshots >/dev/null 2>&1; then
-	[ "$DEPLOYMENT" = new ] \
-		|| fail "existing Restic repository is inaccessible with the provided secret"
 	RESTIC_PASSWORD_FILE="$BUNDLED_RESTIC_PASSWORD_FILE" restic init
 fi
 

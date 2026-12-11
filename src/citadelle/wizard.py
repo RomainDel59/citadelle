@@ -255,7 +255,7 @@ def configure(config_path: Path, secrets_path: Path, force: bool = False) -> lis
 
     config: dict[str, Any] = {
         "version": 1,
-        "instance": {"name": instance_name, "deployment": "new"},
+        "instance": {"name": instance_name},
         "installation": {
             "operator_user": operator_user,
             "service_user": service_user,
