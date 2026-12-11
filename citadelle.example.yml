@@ -3,7 +3,6 @@ version: 1
 
 instance:
   name: citadelle
-  deployment: new
 
 installation:
   operator_user: admin

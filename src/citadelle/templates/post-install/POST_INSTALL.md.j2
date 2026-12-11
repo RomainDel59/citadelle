@@ -21,22 +21,21 @@ WireGuard VPN:
 Do not leave signups open once the expected accounts have been
 created.
 {% else %}Signups are closed. The first account must therefore already exist, for
-example because this instance has been adopted or restored.
+example because this instance has been restored.
 {% endif %}
 The admin page is available at
 `{{ services.vaultwarden.endpoint.rstrip('/') }}/admin`. The token to enter there
 {% if secret.vaultwarden.admin_access_token %}is
 `secrets.vaultwarden.admin_access_token`.{% else %}is not kept in this
-adoption bundle: retrieve it from the password manager that
+bundle: retrieve it from the password manager that
 holds it.{% endif %} The container only receives its Argon2 hash
 `admin_token_hash`.
 {% endif %}
 {% if services.uptime_kuma.enabled %}
 ## Uptime Kuma
 
-{% if config.instance.deployment == 'new' %}Uptime Kuma requires its first
-administrator account to be created interactively. From a device connected
-to the WireGuard VPN:
+On the first installation, Uptime Kuma requires its administrator account
+to be created interactively. From a device connected to the WireGuard VPN:
 
 1. Open {{ services.uptime_kuma.endpoint }}.
 2. Create the administrator account in the initial setup screen.
@@ -44,14 +43,11 @@ to the WireGuard VPN:
 4. Log out, then check that logging back in works.
 
 Citadelle does not store this password: Uptime Kuma provides no official,
-stable interface to initialize this account automatically.
-{% else %}This instance has been adopted. Open
-{{ services.uptime_kuma.endpoint }} from the WireGuard VPN and check that
-logging in with the existing administrator account works. Citadelle does not
-change its credentials.
-{% endif %}
-{% if config.instance.deployment == 'new' %}Once logged in, create an
-HTTP monitor named `Nextcloud` with the following internal URL:
+stable interface to initialize this account automatically. On later
+installations, the account is kept as it is.
+
+Once logged in, create an HTTP monitor named `Nextcloud`, unless it already
+exists, with the following internal URL:
 
 ```text
 http://nextcloud:80/status.php
@@ -59,11 +55,6 @@ http://nextcloud:80/status.php
 
 This probe checks Nextcloud directly on the Docker network. It does not test
 Caddy, DNS or the TLS certificate.
-{% else %}Check that an HTTP monitor named `Nextcloud` exists with the internal
-URL `http://nextcloud:80/status.php`. Create it only if it is missing,
-to avoid a duplicate. This probe checks Nextcloud directly,
-but not Caddy, DNS or the TLS certificate.
-{% endif %}
 {% endif %}
 {% if services.mcp.enabled %}
 ## Nextcloud MCP client

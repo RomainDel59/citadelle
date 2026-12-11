@@ -20,7 +20,11 @@ jobs:
           cache: pip
       - run: pip install -e ".[dev]"
       - run: ruff check .
+      # The runner provides sh, ShellCheck and Docker Compose: the checks of the generated
+      # bundles must run there instead of being skipped.
       - run: python -m unittest discover -s tests -v
+        env:
+          CITADELLE_REQUIRE_TOOLS: "1"
 
   secrets:
     runs-on: ubuntu-latest

@@ -17,6 +17,9 @@ from .errors import CitadelleError
 from .tls import dns_provider_definition
 
 SCHEMA_PATH = Path(__file__).with_name("schema") / "citadelle.schema.json"
+# The installer passes these paths to shell commands: they are limited to characters
+# that never need quoting.
+SAFE_PATH_PATTERN = re.compile(r"/[A-Za-z0-9._/-]*")
 
 
 def load_schema() -> dict[str, Any]:
@@ -98,6 +101,20 @@ def _validate_services(config: dict[str, Any]) -> None:
 
 
 def _validate_paths(config: dict[str, Any]) -> None:
+    installation = config["installation"]
+    paths = [
+        ("installation.directory", installation["directory"]),
+        ("installation.data_directory", installation["data_directory"]),
+    ] + [
+        (f"installation.required_mounts[{index}]", mount)
+        for index, mount in enumerate(installation["required_mounts"])
+    ]
+    for label, path in paths:
+        if not SAFE_PATH_PATTERN.fullmatch(path):
+            raise CitadelleError(
+                f"{label} may only contain letters, digits, '/', '.', '_' and '-': {path}"
+            )
+
     install_directory = PurePosixPath(
         posixpath.normpath(config["installation"]["directory"])
     )
@@ -262,13 +279,26 @@ def _validate_endpoints(config: dict[str, Any]) -> None:
     for service_name, service in config["services"].items():
         if not isinstance(service, dict) or not service.get("enabled"):
             continue
-        endpoint = service.get("endpoint")
-        if not endpoint:
+        if "endpoint" not in service:
             continue
+        endpoint = service["endpoint"]
+        if not endpoint:
+            raise CitadelleError(
+                f"services.{service_name}.endpoint is required when the service is enabled."
+            )
         parsed = urlparse(endpoint)
         if parsed.scheme not in {"http", "https"} or not parsed.hostname:
             raise CitadelleError(
                 f"services.{service_name}.endpoint must be a full HTTP(S) URL."
+            )
+        try:
+            port = parsed.port
+        except ValueError:
+            port = 0
+        if port == 0:
+            raise CitadelleError(
+                f"services.{service_name}.endpoint has an invalid port: "
+                "it must be a number between 1 and 65535."
             )
         if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
             raise CitadelleError(

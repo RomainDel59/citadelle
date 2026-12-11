@@ -48,6 +48,44 @@ class ConfigurationTests(unittest.TestCase):
         with self.assertRaisesRegex(CitadelleError, "TLS is disabled"):
             validate_config(config)
 
+    def test_paths_with_shell_special_characters_are_rejected(self) -> None:
+        for key, value in (
+            ("directory", "/opt/l'installation"),
+            ("data_directory", "/srv/my data"),
+            ("required_mounts", ["/srv/$data"]),
+        ):
+            with self.subTest(key=key):
+                config = example()
+                config["installation"][key] = value
+                with self.assertRaisesRegex(CitadelleError, "may only contain"):
+                    validate_config(config)
+
+    def test_enabled_service_requires_an_endpoint(self) -> None:
+        config = example()
+        config["services"]["nextcloud"]["endpoint"] = None
+        with self.assertRaisesRegex(CitadelleError, "nextcloud.endpoint is required"):
+            validate_config(config)
+
+    def test_disabled_service_may_omit_its_endpoint(self) -> None:
+        config = example()
+        config["services"]["mcp"]["enabled"] = False
+        config["services"]["mcp"]["endpoint"] = None
+        validate_config(config)
+
+    def test_endpoint_with_invalid_port_is_rejected(self) -> None:
+        for port in ("abc", "70000", "0"):
+            with self.subTest(port=port):
+                config = example()
+                config["services"]["nextcloud"]["endpoint"] = f"http://10.8.0.1:{port}"
+                with self.assertRaisesRegex(CitadelleError, "invalid port"):
+                    validate_config(config)
+
+    def test_tls_mode_requiring_public_web_ports_is_rejected(self) -> None:
+        config = example()
+        config["access"]["tls"] = {"mode": "automatic"}
+        with self.assertRaisesRegex(CitadelleError, "automatic"):
+            validate_config(config)
+
     def test_infomaniak_caddy_module_is_pinned(self) -> None:
         config = example()
         config["access"]["tls"] = {"mode": "dns", "dns_provider": "infomaniak"}
@@ -68,6 +106,32 @@ class ConfigurationTests(unittest.TestCase):
             f"--with github.com/caddy-dns/infomaniak@{VERSIONS['caddy_dns_modules']['infomaniak']}",
             dockerfile,
         )
+
+    def test_generate_only_replaces_a_previous_bundle(self) -> None:
+        config = validate_config(example())
+        secrets = empty_secrets(config)
+        generate_internal_secrets(secrets, config)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            unrelated = Path(temporary) / "project"
+            unrelated.mkdir()
+            (unrelated / "citadelle.yml").write_text("kept\n")
+            with self.assertRaisesRegex(CitadelleError, "is not a Citadelle bundle"):
+                generate_bundle(config, secrets, unrelated)
+            self.assertEqual((unrelated / "citadelle.yml").read_text(), "kept\n")
+
+            a_file = Path(temporary) / "file"
+            a_file.write_text("kept\n")
+            with self.assertRaisesRegex(CitadelleError, "is not a Citadelle bundle"):
+                generate_bundle(config, secrets, a_file)
+
+            empty = Path(temporary) / "empty"
+            empty.mkdir()
+            generate_bundle(config, secrets, empty)
+            (empty / "stale").write_text("removed\n")
+            generate_bundle(config, secrets, empty)
+            self.assertFalse((empty / "stale").exists())
+            self.assertTrue((empty / "manifest.json").is_file())
 
     def test_generate_example_bundle(self) -> None:
         config = validate_config(example())
@@ -411,6 +475,76 @@ class ConfigurationTests(unittest.TestCase):
         self.assertIn(f"ADMIN_TOKEN='{token_hash}'", env_file)
         self.assertNotIn(access_token, env_file)
 
+    def test_env_file_values_are_literal_for_docker_compose(self) -> None:
+        config = example()
+        config["access"]["tls"] = {"mode": "dns", "dns_provider": "infomaniak"}
+        config["services"]["mcp"]["enabled"] = True
+        config["services"]["mcp"]["endpoint"] = "http://10.8.0.1:8083"
+        config["services"]["appapi"]["enabled"] = True
+        config["installation"]["service_uid"] = 1001
+        for service in config["services"].values():
+            if service.get("endpoint"):
+                service["endpoint"] = service["endpoint"].replace("http://", "https://")
+        config = validate_config(config)
+        secrets = empty_secrets(config)
+        generate_internal_secrets(secrets, config)
+        tricky = "pa$word ${HOME} it's # not a comment"
+        root = secrets["secrets"]
+        root["dns"]["api_token"] = tricky
+        root["nextcloud"]["admin_password"] = tricky
+        root["nextcloud"]["database_password"] = tricky
+        root["mcp"]["nextcloud_app_password"] = tricky
+        quoted = "'pa$word ${HOME} it\\'s # not a comment'"
+
+        with tempfile.TemporaryDirectory() as temporary:
+            destination = Path(temporary) / "bundle"
+            generate_bundle(config, secrets, destination)
+            services = destination / "services"
+            env_files = {
+                name: (services / name).read_text()
+                for name in (
+                    "caddy/caddy.env",
+                    "nextcloud/nextcloud.env",
+                    "nextcloud/nextcloud-db.env",
+                    "nextcloud/appapi-harp.env",
+                    "nextcloud-mcp-server/nextcloud-mcp-server.env",
+                )
+            }
+
+        self.assertIn(f"DNS_API_TOKEN={quoted}\n", env_files["caddy/caddy.env"])
+        self.assertIn(
+            f"NEXTCLOUD_ADMIN_PASSWORD={quoted}\n", env_files["nextcloud/nextcloud.env"]
+        )
+        self.assertIn(f"MYSQL_PASSWORD={quoted}\n", env_files["nextcloud/nextcloud-db.env"])
+        self.assertIn(
+            f"NEXTCLOUD_PASSWORD={quoted}\n",
+            env_files["nextcloud-mcp-server/nextcloud-mcp-server.env"],
+        )
+        for name, content in env_files.items():
+            for line in filter(None, content.splitlines()):
+                key, _, value = line.partition("=")
+                if key not in {"MYSQL_HOST", "MYSQL_DATABASE", "MYSQL_USER", "OVERWRITEPROTOCOL"}:
+                    self.assertTrue(
+                        value.startswith("'") and value.endswith("'"), f"{name}: {line}"
+                    )
+
+    def test_missing_mcp_password_stays_empty_in_env_file(self) -> None:
+        config = example()
+        config["services"]["mcp"]["enabled"] = True
+        config["services"]["mcp"]["endpoint"] = "http://10.8.0.1:8083"
+        config = validate_config(config)
+        secrets = empty_secrets(config)
+        generate_internal_secrets(secrets, config)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            destination = Path(temporary) / "bundle"
+            generate_bundle(config, secrets, destination)
+            env_file = (
+                destination / "services/nextcloud-mcp-server/nextcloud-mcp-server.env"
+            ).read_text()
+
+        self.assertIn("NEXTCLOUD_PASSWORD=\n", env_file)
+
     def test_vaultwarden_overrides_are_removed_and_verified(self) -> None:
         config = validate_config(example())
         secrets = empty_secrets(config)
@@ -428,7 +562,7 @@ class ConfigurationTests(unittest.TestCase):
         self.assertIn("SIGNUPS_ALLOWED", verifier)
         self.assertIn("VAULTWARDEN_ADMIN_TOKEN_HASH", verifier)
 
-    def test_new_uptime_kuma_instance_documents_admin_creation(self) -> None:
+    def test_uptime_kuma_documents_admin_creation(self) -> None:
         config = example()
         config["services"]["uptime_kuma"] = {
             "enabled": True,
@@ -447,33 +581,11 @@ class ConfigurationTests(unittest.TestCase):
         self.assertIn("## Uptime Kuma", post_install)
         self.assertIn("http://10.8.0.1:8082", post_install)
         self.assertIn("Create the administrator account", post_install)
+        self.assertIn("the account is kept as it is", post_install)
         self.assertIn("HTTP monitor named `Nextcloud`", post_install)
+        self.assertIn("unless it already\nexists", post_install)
         self.assertIn("http://nextcloud:80/status.php", post_install)
         self.assertIn("It does not test", post_install)
-
-    def test_adopted_uptime_kuma_instance_preserves_existing_account(self) -> None:
-        config = example()
-        config["instance"]["deployment"] = "adopt"
-        config["services"]["uptime_kuma"] = {
-            "enabled": True,
-            "purge": False,
-            "endpoint": "http://10.8.0.1:8082",
-        }
-        config = validate_config(config)
-        secrets = empty_secrets(config)
-        secrets["secrets"]["wireguard"]["server_private_key"] = generate_private_key()
-        generate_internal_secrets(secrets, config)
-
-        with tempfile.TemporaryDirectory() as temporary:
-            destination = Path(temporary) / "bundle"
-            generate_bundle(config, secrets, destination)
-            post_install = (destination / "POST_INSTALL.md").read_text()
-
-        self.assertIn("## Uptime Kuma", post_install)
-        self.assertIn("This instance has been adopted", post_install)
-        self.assertIn("change its credentials", post_install)
-        self.assertIn("Create it only if it is missing", post_install)
-        self.assertIn("http://nextcloud:80/status.php", post_install)
 
     def test_enabled_mcp_documents_client_connection(self) -> None:
         config = example()
@@ -512,6 +624,24 @@ class ConfigurationTests(unittest.TestCase):
         self.assertIn('cmp -s "$GENERATED_DAEMON_FILE" "$DOCKER_DAEMON_FILE"', script)
         self.assertIn("systemctl --user restart docker", script)
         self.assertIn("its previous daemon.json was restored", script)
+
+    def test_firewall_is_replaced_in_one_transaction(self) -> None:
+        config = validate_config(example())
+        secrets = empty_secrets(config)
+        generate_internal_secrets(secrets, config)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            destination = Path(temporary) / "bundle"
+            generate_bundle(config, secrets, destination)
+            ruleset = (destination / "host/citadelle-firewall.nft").read_text()
+            applier = (destination / "host/citadelle-firewall-apply").read_text()
+            installer = (destination / "scripts/install.sh").read_text()
+
+        replacement = "table inet citadelle\ndelete table inet citadelle\n"
+        self.assertIn(replacement, ruleset)
+        self.assertLess(ruleset.index(replacement), ruleset.index("table inet citadelle {"))
+        self.assertNotIn("delete table", applier)
+        self.assertIn("'table inet citadelle' 'delete table inet citadelle'", installer)
 
     def test_docker_packages_are_pinned_held_and_restarted(self) -> None:
         config = validate_config(example())
@@ -673,7 +803,6 @@ class ConfigurationTests(unittest.TestCase):
 
     def test_existing_instance_is_backed_up_before_changes(self) -> None:
         config = example()
-        config["instance"]["deployment"] = "adopt"
         config = validate_config(config)
         secrets = empty_secrets(config)
         secrets["secrets"]["wireguard"]["server_private_key"] = generate_private_key()
@@ -692,6 +821,15 @@ class ConfigurationTests(unittest.TestCase):
         self.assertIn("--tag citadelle", installer)
         self.assertIn(backup, installer)
         self.assertIn("restart_stopped_projects", installer)
+        # A service is recorded before being stopped, so that a partial stop is restarted.
+        self.assertLess(
+            installer.index('stopped_projects="$project $stopped_projects"'),
+            installer.index("&& docker compose stop\""),
+        )
+        self.assertLess(
+            installer.index('stopped_containers="$container $stopped_containers"'),
+            installer.index('as_service /usr/bin/docker stop "$container"'),
+        )
         recovery_trap = "trap 'recover_after_installation_failure $?' 0"
         clear_trap = "trap - 0 HUP INT TERM"
         self.assertIn(recovery_trap, installer)
@@ -1060,9 +1198,8 @@ class ConfigurationTests(unittest.TestCase):
         self.assertLess(script.index("sshd -t"), script.index("systemctl reload ssh"))
         self.assertIn("the previous configuration was restored", script)
 
-    def test_adopt_validates_restic_secret_before_installing_it(self) -> None:
+    def test_restic_secret_is_validated_before_installing_it(self) -> None:
         config = example()
-        config["instance"]["deployment"] = "adopt"
         config["backup"]["enabled"] = True
         config = validate_config(config)
         secrets = empty_secrets(config)

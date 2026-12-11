@@ -3,8 +3,8 @@
 ## Files
 
 `citadelle.yml` describes the desired state. It can be recreated with
-`citadelle configure`, but an adopted instance must keep its historical names,
-paths, UIDs and URLs.
+`citadelle configure`, but an installed instance must keep its names, paths,
+UIDs and URLs.
 
 `citadelle.secrets.yml` contains the secrets. During configuration:
 
@@ -32,6 +32,10 @@ if one of them is missing.
 The list can remain empty when a VPS or a simple installation keeps the data
 on the main file system. Citadelle never automatically partitions or formats a
 disk.
+
+`installation.directory`, `installation.data_directory` and the mount points
+are absolute paths made of letters, digits, `/`, `.`, `_` and `-` only, since
+the installer uses them in shell commands.
 
 Restic backups are part of the mandatory base. The repository can be created
 by the first installation, but any rerun on an instance that already contains
@@ -115,15 +119,15 @@ The value of `client-public.key` is entered in `citadelle.yml`. The
 `client-private.key` file stays exclusively on the device concerned and must
 never be copied into the project, the generated bundle or the server.
 
-For a new installation, Citadelle generates the server's private key and
-produces in `clients/wireguard/` a sample configuration for each peer. The
+When the secrets file has none, Citadelle generates the server's private key
+and produces in `clients/wireguard/` a sample configuration for each peer. The
 administrator replaces the private key placeholder with the one kept on the
 device, directly on that device. The bundle therefore never contains the
 clients' private keys.
 
-In `adopt` mode, the server's existing private key is mandatory in
-`citadelle.secrets.yml`. The installer compares the corresponding public key
-with that of the active interface before replacing a file. It thus refuses to
+The server's private key must then be kept in `citadelle.secrets.yml`. On
+each installation, the installer compares the corresponding public key with
+that of the active interface before replacing a file. It thus refuses to
 silently renew the server's identity and make existing clients unusable.
 
 The `client_dns` address must be the server's WireGuard address. Citadelle
@@ -271,12 +275,15 @@ with different ports.
 TLS modes:
 
 - `off`: HTTP, suitable for a local test or a trusted network;
-- `automatic`: Caddy's automatic HTTPS;
 - `internal`: local Caddy authority, whose root certificate must be
   distributed to clients. The installer also imports it into Nextcloud's own
   certificate store, which Nextcloud uses for its outgoing requests such as
   AppAPI heartbeats;
 - `dns`: DNS validation, initially supported with Infomaniak.
+
+A certificate from a public authority is always obtained through DNS
+validation: since the firewall only accepts WireGuard from the Internet, the
+authority cannot reach the server to validate it over HTTP.
 
 ## Mail
 
@@ -322,7 +329,7 @@ Citadelle: `bookmarks`, `calendar`, `contacts` and `photos`.
   the installation stops with an error if it is abnormally missing;
 - `enabled: false` disables the app without deleting its data.
 
-An adoption therefore keeps existing bookmarks, calendars, contacts, albums and
+An update therefore keeps existing bookmarks, calendars, contacts, albums and
 files. Citadelle does not delete a Nextcloud app's data just because the app is
 disabled.
 
@@ -347,8 +354,8 @@ admin interface are kept.
 
 For a new instance, first leave `signups_allowed: true`, create the first
 account, then set the value to `false`, validate, regenerate and rerun the
-installation. The bundle's `POST_INSTALL.md` recalls this procedure. For an
-adoption where accounts already exist, use `false` directly.
+installation. The bundle's `POST_INSTALL.md` recalls this procedure. When the
+accounts already exist, for example after a restore, use `false` directly.
 
 Two separate secrets configure access to `/admin`:
 
@@ -359,9 +366,9 @@ Two separate secrets configure access to `/admin`:
 
 If both fields are empty, Citadelle generates a random token and its hash. If
 only the plaintext token is provided, its hash is generated. If both are
-provided, validation checks that they match. For an adoption, the plaintext
-token can remain empty if the administrator does not want to copy it into the
-secrets file, but the hash remains mandatory.
+provided, validation checks that they match. The plaintext token can remain
+empty if the administrator does not want to copy it into the secrets file, but
+the hash remains mandatory.
 
 A hash can also be generated with the Vaultwarden image chosen in the
 configuration:

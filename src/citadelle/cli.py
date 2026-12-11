@@ -12,7 +12,6 @@ from .io import dump_yaml, load_yaml
 from .secrets import (
     empty_secrets,
     generate_internal_secrets,
-    import_env_secrets,
     load_secrets,
     missing_secret_paths,
 )
@@ -44,18 +43,6 @@ def _parser() -> argparse.ArgumentParser:
         help="Generate missing internal secrets",
     )
 
-    import_command = subcommands.add_parser(
-        "import-secrets", help="Import secrets from legacy .env files"
-    )
-    import_command.add_argument("--config", type=Path, default=Path("citadelle.yml"))
-    import_command.add_argument("--secrets", type=Path, default=Path("citadelle.secrets.yml"))
-    import_command.add_argument(
-        "--services-dir",
-        type=Path,
-        required=True,
-        help="Path to the legacy services directory containing the .env files",
-    )
-
     generate = subcommands.add_parser("generate", help="Generate the installation bundle")
     generate.add_argument("--config", type=Path, default=Path("citadelle.yml"))
     generate.add_argument("--secrets", type=Path, default=Path("citadelle.secrets.yml"))
@@ -83,15 +70,6 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Secrets ready: {args.secrets}")
             if generated:
                 print("Internal secrets generated: " + ", ".join(generated))
-            return 0
-
-        if args.command == "import-secrets":
-            imported, missing = import_env_secrets(config, args.services_dir, args.secrets)
-            print(f"Secrets imported: {len(imported)}")
-            if imported:
-                print("Imported keys: " + ", ".join(imported))
-            if missing:
-                print("Keys to fill in: " + ", ".join(missing))
             return 0
 
         secrets = load_secrets(args.secrets)

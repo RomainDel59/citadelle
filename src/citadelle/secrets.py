@@ -10,7 +10,7 @@ from argon2.exceptions import InvalidHashError, VerificationError
 
 from .ddns import provider_definition
 from .errors import CitadelleError
-from .io import dump_yaml, load_yaml
+from .io import load_yaml
 from .wireguard import generate_private_key, public_key
 
 VAULTWARDEN_PASSWORD_HASHER = PasswordHasher(
@@ -76,97 +76,10 @@ def generate_internal_secrets(data: dict[str, Any], config: dict[str, Any]) -> l
         if access_token and not token_hash:
             vaultwarden["admin_token_hash"] = VAULTWARDEN_PASSWORD_HASHER.hash(access_token)
             generated.append("vaultwarden.admin_token_hash")
-    if (
-        config["instance"]["deployment"] == "new"
-        and not root["wireguard"].get("server_private_key")
-    ):
+    if not root["wireguard"].get("server_private_key"):
         root["wireguard"]["server_private_key"] = generate_private_key()
         generated.append("wireguard.server_private_key")
     return generated
-
-
-def parse_env(path: Path) -> dict[str, str]:
-    values: dict[str, str] = {}
-    if not path.is_file():
-        return values
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        values[key.strip()] = value.strip().strip('"').strip("'")
-    return values
-
-
-def import_env_secrets(
-    config: dict[str, Any], services_dir: Path, destination: Path
-) -> tuple[list[str], list[str]]:
-    data = load_yaml(destination) if destination.exists() else empty_secrets(config)
-    root = data["secrets"]
-    mappings = {
-        services_dir / "caddy" / "caddy.env": [
-            ("INFOMANIAK_API_TOKEN", root["dns"], "api_token", "dns.api_token")
-        ],
-        services_dir / "nextcloud" / "nextcloud-db.env": [
-            (
-                "MYSQL_ROOT_PASSWORD",
-                root["nextcloud"],
-                "database_root_password",
-                "nextcloud.database_root_password",
-            ),
-            (
-                "MYSQL_PASSWORD",
-                root["nextcloud"],
-                "database_password",
-                "nextcloud.database_password",
-            ),
-        ],
-        services_dir / "nextcloud" / "nextcloud.env": [
-            (
-                "NEXTCLOUD_ADMIN_PASSWORD",
-                root["nextcloud"],
-                "admin_password",
-                "nextcloud.admin_password",
-            ),
-        ],
-        services_dir / "nextcloud" / "appapi-harp.env": [
-            (
-                "HP_SHARED_KEY",
-                root["nextcloud"],
-                "appapi_shared_key",
-                "nextcloud.appapi_shared_key",
-            ),
-        ],
-        services_dir / "nextcloud-mcp-server" / "nextcloud-mcp-server.env": [
-            (
-                "NEXTCLOUD_PASSWORD",
-                root["mcp"],
-                "nextcloud_app_password",
-                "mcp.nextcloud_app_password",
-            ),
-        ],
-    }
-    imported: list[str] = []
-    for env_path, entries in mappings.items():
-        env = parse_env(env_path)
-        for env_key, target, target_key, label in entries:
-            if env.get(env_key):
-                target[target_key] = env[env_key]
-                imported.append(label)
-
-    vaultwarden_env = parse_env(services_dir / "vaultwarden" / "vaultwarden.env")
-    legacy_admin_token = vaultwarden_env.get("ADMIN_TOKEN")
-    if legacy_admin_token:
-        target_key = (
-            "admin_token_hash" if legacy_admin_token.startswith("$argon2") else "admin_access_token"
-        )
-        root["vaultwarden"][target_key] = legacy_admin_token
-        imported.append(f"vaultwarden.{target_key}")
-        generate_internal_secrets(data, config)
-
-    missing = missing_secret_paths(config, data)
-    dump_yaml(destination, data, mode=0o600)
-    return imported, missing
 
 
 def missing_secret_paths(config: dict[str, Any], data: dict[str, Any]) -> list[str]:
@@ -182,17 +95,10 @@ def missing_secret_paths(config: dict[str, Any], data: dict[str, Any]) -> list[s
         provider = provider_definition(config["network"]["ddns"]["provider"])
         if provider:
             required.extend(("ddns", credential) for credential in provider["credentials"])
-    if config["instance"]["deployment"] == "adopt":
-        required.append(("wireguard", "server_private_key"))
     if config["services"]["appapi"]["enabled"]:
         required.append(("nextcloud", "appapi_shared_key"))
     if config["services"]["vaultwarden"]["enabled"]:
         required.append(("vaultwarden", "admin_token_hash"))
-    # A new instance creates its MCP app password with OCC after Nextcloud
-    # first starts. An adoption must provide the existing token so that no
-    # new access is created silently.
-    if config["services"]["mcp"]["enabled"] and config["instance"]["deployment"] == "adopt":
-        required.append(("mcp", "nextcloud_app_password"))
     if config["backup"]["enabled"]:
         required.append(("backup", "restic_password"))
     system_mail = config["mail"]["system"]

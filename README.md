@@ -14,13 +14,12 @@ connected to any IMAP- and SMTP-compatible provider.
 - Debian 13 support only;
 - rootless Docker under a dedicated account;
 - access by IP, local name or domain;
-- HTTP for a test environment, automatic, internal or DNS-based HTTPS for
-  production;
+- HTTP for a test environment, internal or DNS-based HTTPS for production;
 - secrets kept separate from the configuration and never versioned;
 - generated, reproducible installation files;
 - mandatory Restic backup, followed by Debian security updates at 02:00 by
   default;
-- idempotent installation and an adoption mode for an existing instance.
+- idempotent installation, which updates an existing instance in place;
 - mandatory WireGuard: services are only exposed inside the VPN.
 
 ## Development
@@ -72,7 +71,7 @@ checks the mount points declared in the configuration, but never partitions or
 formats a disk.
 
 The Restic repository specified in the configuration must be available during
-any adoption or update. The first installation can initialize a new
+any update. The first installation can initialize a new
 repository. An existing instance is briefly stopped and backed up before any
 change; on failure, its containers are restarted and the installation stops.
 
@@ -162,22 +161,6 @@ downgraded. Before stopping anything, the installer compares the installed
 Nextcloud version with the one provided by the bundle and stops if the
 upgrade skips a major version or goes back to an older version. Releases must
 then be installed one after the other.
-
-## Adopting the legacy instance
-
-The local `citadelle.yml` file already contains the non-secret settings of the
-original instance and uses `instance.deployment: adopt`.
-
-During a migration, the old `.env` files can be imported from their original
-location without displaying their values:
-
-```bash
-citadelle import-secrets --services-dir /path/to/old/services
-```
-
-Values that do not exist locally remain empty in `citadelle.secrets.yml`. They
-must be filled in before `validate` and `generate`. An existing secret is never
-replaced automatically.
 
 ## Tests
 

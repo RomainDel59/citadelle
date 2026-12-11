@@ -1,0 +1,20 @@
+# Runs a command as the service account, with the environment of its rootless Docker.
+as_service() (
+	as_service_uid=$(id -u "$SERVICE_USER") || exit 1
+	as_service_home=$(getent passwd "$SERVICE_USER" | cut -d: -f6)
+	[ -n "$as_service_home" ] || exit 1
+	exec runuser --user "$SERVICE_USER" -- env \
+		HOME="$as_service_home" \
+		USER="$SERVICE_USER" \
+		LOGNAME="$SERVICE_USER" \
+		XDG_RUNTIME_DIR="/run/user/$as_service_uid" \
+		DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$as_service_uid/bus" \
+		DOCKER_HOST="unix:///run/user/$as_service_uid/docker.sock" \
+		PATH=/usr/local/bin:/usr/bin:/bin \
+		"$@"
+)
+
+# Runs a shell command line as the service account.
+as_service_shell() {
+	as_service /bin/sh -lc "$1"
+}

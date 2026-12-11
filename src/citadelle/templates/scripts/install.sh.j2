@@ -1,12 +1,11 @@
 #!/bin/sh
 set -eu
 
-BUNDLE_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+BUNDLE_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 INSTALL_DIR={{ install_directory | shellquote }}
 OPERATOR_USER={{ config.installation.operator_user | shellquote }}
 SERVICE_USER={{ config.installation.service_user | shellquote }}
 SERVICE_UID={{ config.installation.service_uid or '' }}
-DEPLOYMENT={{ config.instance.deployment | shellquote }}
 WIREGUARD_INTERFACE={{ config.network.wireguard.interface | shellquote }}
 RESTIC_INSTANCE_TAG={{ ('instance-' ~ config.instance.name) | shellquote }}
 INSTALLATION_COMPLETE_FILE=/etc/citadelle/installation-complete
@@ -58,24 +57,7 @@ exec 9>/run/lock/citadelle-operation.lock
 flock -w 600 9 \
 	|| fail "a backup or another Citadelle installation is already in progress"
 
-as_service() (
-	as_service_uid=$(id -u "$SERVICE_USER") || exit 1
-	as_service_home=$(getent passwd "$SERVICE_USER" | cut -d: -f6)
-	[ -n "$as_service_home" ] || exit 1
-	exec runuser --user "$SERVICE_USER" -- env \
-		HOME="$as_service_home" \
-		USER="$SERVICE_USER" \
-		LOGNAME="$SERVICE_USER" \
-		XDG_RUNTIME_DIR="/run/user/$as_service_uid" \
-		DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$as_service_uid/bus" \
-		DOCKER_HOST="unix:///run/user/$as_service_uid/docker.sock" \
-		PATH=/usr/local/bin:/usr/bin:/bin \
-		"$@"
-)
-
-as_service_shell() {
-	as_service /bin/sh -lc "$1"
-}
+{% include "shared/as-service.sh.j2" %}
 
 harden_bundle() {
 	find "$BUNDLE_DIR" -type d -exec chmod 0700 {} +
@@ -113,12 +95,6 @@ findmnt --mountpoint {{ mountpoint | shellquote }} >/dev/null 2>&1 \
 existing_instance=false
 if [ -f "$INSTALLATION_COMPLETE_FILE" ]; then
 	existing_instance=true
-elif [ "$DEPLOYMENT" = adopt ] && [ -f "$INSTALL_DIR/nextcloud/compose.yml" ]; then
-	existing_instance=true
-fi
-
-if [ "$DEPLOYMENT" = adopt ] && [ "$existing_instance" != true ]; then
-	fail "no existing Nextcloud installation was found in adoption mode"
 fi
 {% if services.vaultwarden.purge or services.uptime_kuma.purge or services.mcp.purge or services.appapi.purge or services.lucarne.purge %}
 if [ "$existing_instance" != true ]; then
@@ -190,12 +166,13 @@ if [ "$existing_instance" = true ]; then
 		[ -f "$INSTALL_DIR/$project/compose.yml" ] || return 0
 		if as_service_shell \
 			"cd '$INSTALL_DIR/$project' && docker compose ps --status running --quiet | grep -q ."; then
+			# Recorded first, so that a partial stop is restarted as well.
+			stopped_projects="$project $stopped_projects"
 			if ! as_service_shell \
 				"cd '$INSTALL_DIR/$project' && docker compose stop"; then
 				restart_stopped_projects
 				fail "could not stop $project before the backup"
 			fi
-			stopped_projects="$project $stopped_projects"
 		fi
 	}
 	stop_container_for_backup() {
@@ -203,11 +180,11 @@ if [ "$existing_instance" = true ]; then
 		if as_service /usr/bin/docker inspect \
 			--format '{% raw %}{{.State.Running}}{% endraw %}' "$container" 2>/dev/null \
 			| grep -Fxq true; then
+			stopped_containers="$container $stopped_containers"
 			if ! as_service /usr/bin/docker stop "$container"; then
 				restart_stopped_projects
 				fail "could not stop $container before the backup"
 			fi
-			stopped_containers="$container $stopped_containers"
 		fi
 	}
 
@@ -319,9 +296,6 @@ if ip link show "$WIREGUARD_INTERFACE" >/dev/null 2>&1; then
 				|| fail "current SSH session peer is missing from the generated WireGuard configuration"
 		fi
 	fi
-elif [ "$DEPLOYMENT" = adopt ]; then
-	rm -f "$wireguard_stripped"
-	fail "WireGuard interface $WIREGUARD_INTERFACE is missing in adoption mode"
 fi
 
 install -d -m 0700 "$WIREGUARD_CONFIG_DIRECTORY"
@@ -395,7 +369,7 @@ if nft list table inet citadelle > "$firewall_backup/citadelle.nft" 2>/dev/null;
 	had_firewall=true
 fi
 firewall_check="$firewall_backup/check.nft"
-sed "s/^table inet citadelle {/table inet citadelle_check_$$ {/" \
+sed "s/table inet citadelle\( {\)\{0,1\}$/table inet citadelle_check_$$\1/" \
 	"$BUNDLE_DIR/host/citadelle-firewall.nft" > "$firewall_check"
 if ! nft -c -f "$firewall_check"; then
 	rm -f "$firewall_check"
@@ -414,9 +388,13 @@ systemctl daemon-reload
 systemctl enable citadelle-firewall.service
 if ! systemctl restart citadelle-firewall.service; then
 	systemctl disable citadelle-firewall.service || true
-	nft delete table inet citadelle 2>/dev/null || true
 	if [ "$had_firewall" = true ]; then
-		nft -f "$firewall_backup/citadelle.nft" || true
+		{
+			printf '%s\n' 'table inet citadelle' 'delete table inet citadelle'
+			cat "$firewall_backup/citadelle.nft"
+		} | nft -f - || true
+	else
+		nft delete table inet citadelle 2>/dev/null || true
 	fi
 	rm -f "$firewall_backup/citadelle.nft"
 	rmdir "$firewall_backup"
@@ -529,8 +507,6 @@ if id "$SERVICE_USER" >/dev/null 2>&1; then
 			|| fail "$SERVICE_USER exists with UID $actual_uid instead of $SERVICE_UID"
 	fi
 else
-	[ "$DEPLOYMENT" = new ] \
-		|| fail "$SERVICE_USER is missing although adoption mode is requested"
 	if [ -n "$SERVICE_UID" ]; then
 		adduser --disabled-password --gecos "" --uid "$SERVICE_UID" "$SERVICE_USER"
 	else
@@ -544,7 +520,6 @@ SERVICE_HOME=$(getent passwd "$SERVICE_USER" | cut -d: -f6)
 loginctl enable-linger "$SERVICE_USER"
 
 if ! command -v docker >/dev/null 2>&1; then
-	[ "$DEPLOYMENT" = new ] || fail "Docker is missing in adoption mode"
 	apt-get update
 	apt-get install -y ca-certificates curl gpg uidmap dbus-user-session systemd-container
 	install -m 0755 -d /etc/apt/keyrings
@@ -563,6 +538,7 @@ Architectures: $(dpkg --print-architecture)
 Signed-By: /etc/apt/keyrings/docker.asc
 EOF
 	apt-get update
+	# shellcheck disable=SC2086 # The list is split into one argument per package.
 	apt-get install -y $DOCKER_PACKAGES
 	systemctl disable --now docker.service docker.socket || true
 	[ ! -S /var/run/docker.sock ] || rm -f /var/run/docker.sock
@@ -577,10 +553,12 @@ for docker_package in $DOCKER_PACKAGES; do
 done
 if [ "$docker_packages_updated" = true ]; then
 	apt-get update
+	# shellcheck disable=SC2086 # The list is split into one argument per package.
 	apt-get install -y --allow-change-held-packages $DOCKER_PACKAGES
 	systemctl disable --now docker.service docker.socket || true
 	[ ! -S /var/run/docker.sock ] || rm -f /var/run/docker.sock
 fi
+# shellcheck disable=SC2086 # The list is split into one argument per package.
 apt-mark hold $DOCKER_PACKAGE_NAMES >/dev/null
 
 restart_rootless_docker() {
@@ -596,7 +574,6 @@ restart_rootless_docker() {
 
 install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 0700 "$SERVICE_HOME/.config"
 if ! as_service_shell 'docker info >/dev/null 2>&1'; then
-	[ "$DEPLOYMENT" = new ] || fail "rootless Docker is not operational"
 	as_service_shell 'dockerd-rootless-setuptool.sh install'
 fi
 
@@ -699,8 +676,6 @@ export RESTIC_REPOSITORY
 
 if ! RESTIC_PASSWORD_FILE="$BUNDLED_RESTIC_PASSWORD_FILE" \
 	restic snapshots >/dev/null 2>&1; then
-	[ "$DEPLOYMENT" = new ] \
-		|| fail "existing Restic repository is inaccessible with the provided secret"
 	RESTIC_PASSWORD_FILE="$BUNDLED_RESTIC_PASSWORD_FILE" restic init
 fi
 

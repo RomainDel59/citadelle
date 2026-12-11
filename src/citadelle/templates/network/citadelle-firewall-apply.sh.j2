@@ -8,5 +8,5 @@ RULESET=/etc/citadelle/firewall.nft
 	exit 1
 }
 
-nft delete table inet citadelle 2>/dev/null || true
+# The ruleset replaces the previous table itself, in the same transaction.
 nft -f "$RULESET"
