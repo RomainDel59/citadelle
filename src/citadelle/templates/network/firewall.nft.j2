@@ -1,3 +1,8 @@
+# The whole file is applied in one transaction: the previous table is replaced only if
+# the new rules load, so a failure never leaves the server without them.
+table inet citadelle
+delete table inet citadelle
+
 table inet citadelle {
 	chain input {
 		type filter hook input priority filter; policy drop;

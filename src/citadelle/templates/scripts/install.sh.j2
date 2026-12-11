@@ -395,7 +395,7 @@ if nft list table inet citadelle > "$firewall_backup/citadelle.nft" 2>/dev/null;
 	had_firewall=true
 fi
 firewall_check="$firewall_backup/check.nft"
-sed "s/^table inet citadelle {/table inet citadelle_check_$$ {/" \
+sed "s/table inet citadelle\( {\)\{0,1\}$/table inet citadelle_check_$$\1/" \
 	"$BUNDLE_DIR/host/citadelle-firewall.nft" > "$firewall_check"
 if ! nft -c -f "$firewall_check"; then
 	rm -f "$firewall_check"
@@ -414,9 +414,13 @@ systemctl daemon-reload
 systemctl enable citadelle-firewall.service
 if ! systemctl restart citadelle-firewall.service; then
 	systemctl disable citadelle-firewall.service || true
-	nft delete table inet citadelle 2>/dev/null || true
 	if [ "$had_firewall" = true ]; then
-		nft -f "$firewall_backup/citadelle.nft" || true
+		{
+			printf '%s\n' 'table inet citadelle' 'delete table inet citadelle'
+			cat "$firewall_backup/citadelle.nft"
+		} | nft -f - || true
+	else
+		nft delete table inet citadelle 2>/dev/null || true
 	fi
 	rm -f "$firewall_backup/citadelle.nft"
 	rmdir "$firewall_backup"

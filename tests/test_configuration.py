@@ -513,6 +513,24 @@ class ConfigurationTests(unittest.TestCase):
         self.assertIn("systemctl --user restart docker", script)
         self.assertIn("its previous daemon.json was restored", script)
 
+    def test_firewall_is_replaced_in_one_transaction(self) -> None:
+        config = validate_config(example())
+        secrets = empty_secrets(config)
+        generate_internal_secrets(secrets, config)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            destination = Path(temporary) / "bundle"
+            generate_bundle(config, secrets, destination)
+            ruleset = (destination / "host/citadelle-firewall.nft").read_text()
+            applier = (destination / "host/citadelle-firewall-apply").read_text()
+            installer = (destination / "scripts/install.sh").read_text()
+
+        replacement = "table inet citadelle\ndelete table inet citadelle\n"
+        self.assertIn(replacement, ruleset)
+        self.assertLess(ruleset.index(replacement), ruleset.index("table inet citadelle {"))
+        self.assertNotIn("delete table", applier)
+        self.assertIn("'table inet citadelle' 'delete table inet citadelle'", installer)
+
     def test_docker_packages_are_pinned_held_and_restarted(self) -> None:
         config = validate_config(example())
         secrets = empty_secrets(config)
