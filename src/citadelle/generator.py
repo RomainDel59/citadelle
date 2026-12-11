@@ -169,6 +169,15 @@ def generate_bundle(
     versions = load_versions()
 
     if destination.exists():
+        # Only a previous bundle is replaced, so that a mistyped output path never
+        # deletes unrelated files.
+        if not destination.is_dir() or (
+            any(destination.iterdir()) and not (destination / "manifest.json").is_file()
+        ):
+            raise CitadelleError(
+                f"{destination} exists and is not a Citadelle bundle: "
+                "choose another output directory."
+            )
         shutil.rmtree(destination)
     destination.mkdir(parents=True)
 

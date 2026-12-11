@@ -95,6 +95,32 @@ class ConfigurationTests(unittest.TestCase):
             dockerfile,
         )
 
+    def test_generate_only_replaces_a_previous_bundle(self) -> None:
+        config = validate_config(example())
+        secrets = empty_secrets(config)
+        generate_internal_secrets(secrets, config)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            unrelated = Path(temporary) / "project"
+            unrelated.mkdir()
+            (unrelated / "citadelle.yml").write_text("kept\n")
+            with self.assertRaisesRegex(CitadelleError, "is not a Citadelle bundle"):
+                generate_bundle(config, secrets, unrelated)
+            self.assertEqual((unrelated / "citadelle.yml").read_text(), "kept\n")
+
+            a_file = Path(temporary) / "file"
+            a_file.write_text("kept\n")
+            with self.assertRaisesRegex(CitadelleError, "is not a Citadelle bundle"):
+                generate_bundle(config, secrets, a_file)
+
+            empty = Path(temporary) / "empty"
+            empty.mkdir()
+            generate_bundle(config, secrets, empty)
+            (empty / "stale").write_text("removed\n")
+            generate_bundle(config, secrets, empty)
+            self.assertFalse((empty / "stale").exists())
+            self.assertTrue((empty / "manifest.json").is_file())
+
     def test_generate_example_bundle(self) -> None:
         config = validate_config(example())
         secrets = empty_secrets(config)
